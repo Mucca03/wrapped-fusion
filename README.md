@@ -1,107 +1,111 @@
 # Wrapped Fusión
 
-Un resumen musical —privado y 100 % offline— generado desde el historial de escuchas de **Navidrome** y empaquetado en un único archivo HTML.
+**English** · [Español](README.es.md)
 
-![Portada del Wrapped](docs/portada.jpg)
+A private, 100% offline music recap generated from your **Navidrome** listening history and packaged into a single HTML file.
 
-> Las capturas usan el historial real del autor para mostrar el funcionamiento.
+![Wrapped cover](docs/cover.jpg)
 
-## Qué incluye
+> Screenshots use the author's real listening history to show how it works.
 
-- **10 secciones**: resumen, canciones, artistas, álbumes, hábitos, madrugada, descubrimientos, géneros, biblioteca y tarjeta para compartir.
-- **Selector de período** por año y por mes.
-- **Reproductor** con fragmentos de 10 segundos, onda real de cada fragmento y controles de reproducción.
-- **Calendario de escuchas**: cada día con actividad abre el detalle y permite buscar dentro de ese día.
-- **Rankings interactivos** de artistas y álbumes, con sus canciones top y evolución por mes.
-- **Modo historia** a pantalla completa con teclado y gestos.
-- **Tarjeta PNG 1080 × 1920** generada en el navegador para descargar.
-- **Diseño adaptable** de 320 px a escritorio, con modo de movimiento reducido, RTL y navegación por teclado.
-- **Sin conexión**: CSS, JavaScript, portadas, audio y datos van dentro del mismo archivo.
+## What's inside
 
-## En movimiento
+- **10 chapters**: summary, songs, artists, albums, habits, late night, discoveries, genres, library and a shareable card.
+- **Period selector** by year and by month.
+- **Player** with 10-second previews, the real waveform of each clip, and playback controls.
+- **Listening calendar**: every active day opens its details and supports in-day search.
+- **Interactive rankings** of artists and albums, with their top songs and monthly evolution.
+- **Story mode** full screen, with keyboard and swipe gestures.
+- **1080 × 1920 PNG card** rendered in the browser and ready to download.
+- **Responsive design** from 320 px to desktop, with reduced motion, RTL and keyboard navigation.
+- **Offline**: CSS, JavaScript, cover art, audio and data all live inside the same file.
 
-![El vinilo gira con la reproducción](docs/vinilo.gif)
+## In motion
 
-![Recorrido por las secciones](docs/recorrido.gif)
+![The vinyl spins while playing](docs/vinyl.gif)
 
-## Capturas
+![Touring the chapters](docs/tour.gif)
 
-| Calendario y búsqueda por día | Ranking de canciones |
+## Screenshots
+
+| Calendar and in-day search | Song ranking |
 | --- | --- |
-| ![Calendario](docs/dia.jpg) | ![Canciones](docs/canciones.jpg) |
+| ![Calendar](docs/calendar-day.jpg) | ![Songs](docs/songs.jpg) |
 
-| Tarjeta para compartir | En el celular |
+| Share card | On mobile |
 | --- | --- |
-| ![Tarjeta](docs/tarjeta.jpg) | ![Móvil](docs/movil.jpg) |
+| ![Share card](docs/share-card.jpg) | ![Mobile](docs/mobile.jpg) |
 
-## Cómo funciona
+## How it works
 
-1. Lee **en modo solo lectura** la base de datos de Navidrome (`navidrome.db`): escuchas, pistas, álbumes, artistas, géneros y favoritos.
-2. Agrupa el historial por año y por mes y calcula los totales, rankings, rachas, horas y descubrimientos.
-3. Extrae con **ffmpeg** un fragmento de 10 segundos de las canciones destacadas y dibuja su onda.
-4. Reduce las portadas con **Pillow** para aligerar la página.
-5. Sustituye los datos en la plantilla y escribe un HTML autocontenido, con permisos `0600`.
+1. Reads the Navidrome database (`navidrome.db`) **in read-only mode**: plays, tracks, albums, artists, genres and favourites.
+2. Groups the history by year and month and computes totals, rankings, streaks, hours and discoveries.
+3. Uses **ffmpeg** to extract a 10-second clip from the featured tracks and draws its waveform.
+4. Shrinks cover art with **Pillow** to keep the page light.
+5. Injects the data into the template and writes a self-contained HTML file with `0600` permissions.
 
-La página no hace peticiones externas: la política CSP permite solo `data:` e inline.
+The page makes no external requests: its CSP allows only `data:` and inline content.
 
-## Requisitos
+## Requirements
 
-- Linux (usa `xdg-user-dir` para encontrar el Escritorio).
-- Python 3.11 o superior.
-- `ffmpeg` en el `PATH`.
-- `Pillow` y `mutagen`.
-- Una base de datos de Navidrome con escuchas registradas.
+- Linux (uses `xdg-user-dir` to find the Desktop).
+- Python 3.11 or newer.
+- `ffmpeg` available in `PATH`.
+- `Pillow` and `mutagen`.
+- A Navidrome database with recorded plays.
 
-## Uso
+## Usage
 
 ```bash
 chmod +x generar-wrapped
 ./generar-wrapped
 ```
 
-Por defecto escribe `Wrapped - Fusión.html` en el Escritorio. Opciones:
+By default it writes `Wrapped - Fusión.html` to the Desktop. Options:
 
-| Opción | Descripción |
+| Option | Description |
 | --- | --- |
-| `--user` | Usuario de Navidrome (`NAVIDROME_USER`). |
-| `--db` | Ruta a `navidrome.db` (`NAVIDROME_DB`). |
-| `--library` | Raíz de la biblioteca musical (`NAVIDROME_LIBRARY`). |
-| `--spotify` | JSON de importaciones de Spotify, opcional (`WRAPPED_SPOTIFY`). |
-| `--dest` | Carpeta de salida; por defecto, el Escritorio. |
+| `--user` | Navidrome user (`NAVIDROME_USER`). |
+| `--db` | Path to `navidrome.db` (`NAVIDROME_DB`). |
+| `--library` | Root of the music library (`NAVIDROME_LIBRARY`). |
+| `--spotify` | Optional Spotify imports JSON (`WRAPPED_SPOTIFY`). |
+| `--dest` | Output folder; defaults to the Desktop. |
 
-Ejemplo:
+Example:
 
 ```bash
 ./generar-wrapped \
-  --user mi_usuario \
+  --user my_user \
   --db ~/navidrome/data/navidrome.db \
-  --library ~/Música \
-  --dest ~/Escritorio
+  --library ~/Music \
+  --dest ~/Desktop
 ```
 
-También valen las variables de entorno, útil para un `cron` o un servicio:
+Environment variables work too, which is handy for `cron` or a service:
 
 ```bash
-NAVIDROME_USER=mi_usuario NAVIDROME_DB=~/navidrome/data/navidrome.db ./generar-wrapped
+NAVIDROME_USER=my_user NAVIDROME_DB=~/navidrome/data/navidrome.db ./generar-wrapped
 ```
 
-El script solo sobrescribe archivos que llevan su marca de propietario en las primeras líneas.
+The script only overwrites files that carry its owner marker in the first lines.
 
-## Estructura
+## Structure
 
 ```text
-generar-wrapped     Generador completo (datos + plantilla + estilos + lógica)
-docs/               Capturas y GIFs usados en este README
+generar-wrapped     Full generator (data + template + styles + logic)
+docs/               Screenshots and GIFs used by these READMEs
+README.md           English README
+README.es.md        Spanish README
 LICENSE             MIT
-THIRD-PARTY.md      Atribuciones y licencias de terceros
+THIRD-PARTY.md      Third-party attributions and licences
 ```
 
-## Privacidad y derechos
+## Privacy and rights
 
-El HTML generado contiene el historial de escucha, las portadas y fragmentos de audio de las canciones. No se versiona en este repositorio: `.gitignore` excluye los HTML, las bases de datos y los archivos de audio.
+The generated HTML contains the listening history, cover art and audio clips of the songs. It is not versioned in this repository: `.gitignore` excludes HTML files, databases and audio.
 
-Las portadas y los fragmentos pertenecen a sus respectivos titulares y se usan aquí únicamente como demostración local. Si publicas tu propia versión, revisa antes qué datos y qué material quieres exponer.
+Cover art and clips belong to their respective owners and are used here only as a local demonstration. If you publish your own version, review first which data and which material you want to expose.
 
-## Licencia
+## License
 
-Código bajo [MIT](LICENSE). Atribuciones de ideas y paletas en [THIRD-PARTY.md](THIRD-PARTY.md).
+Code under [MIT](LICENSE). Credits and palette attribution in [THIRD-PARTY.md](THIRD-PARTY.md).
