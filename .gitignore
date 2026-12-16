@@ -1,0 +1,14 @@
+# Salidas generadas: nunca versionar datos personales ni material con derechos.
+*.html
+*.db
+*.sqlite
+*.sqlite3
+*.mp3
+*.flac
+*.m4a
+*.ogg
+*.lrc
+importados.json
+
+__pycache__/
+*.py[cod]

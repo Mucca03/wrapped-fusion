@@ -1,0 +1,1958 @@
+#!/usr/bin/python3
+"""Create or refresh the private, self-contained Navidrome Wrapped (Fusión edition)."""
+
+from array import array
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+import argparse
+import base64
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+
+HOME = Path.home()
+LIBRARY = Path(os.environ.get("NAVIDROME_LIBRARY") or HOME / "Música/Musica")
+DATAB = Path(os.environ.get("NAVIDROME_DB") or HOME / "navidrome/data/navidrome.db")
+ACCOUNT = os.environ.get("NAVIDROME_USER") or "Mucca03"
+SPOTIFY = Path(os.environ.get("WRAPPED_SPOTIFY")
+               or HOME / ".local/state/slskd-flac/spotify-faltantes/importados.json")
+MARKER = "<!-- Wrapped interactivo: comparación local -->"
+DEST_NAME = "Wrapped - Fusión.html"
+TIMESTAMP = re.compile(r"^\s*\[(?:\d{1,3}):[0-5]\d(?:[.:]\d{1,3})?\]")
+
+
+# --- Navidrome data. Kept importable: the preview tools reuse these helpers. ---
+
+
+def listening_history():
+    with sqlite3.connect(DATAB.as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            """SELECT s.submission_time, s.media_file_id AS track_id, m.title,
+                      m.path, m.artist, m.album_id, m.album, m.album_artist, m.participants
+               FROM scrobbles s JOIN user u ON s.user_id=u.id
+               LEFT JOIN media_file m ON m.id=s.media_file_id
+               WHERE u.user_name=? ORDER BY s.submission_time""", (ACCOUNT,),
+        ).fetchall()
+        genres = defaultdict(set)
+        for track_id, tag in db.execute(
+            """SELECT media_file_id, tag_value FROM media_file_tags
+               JOIN tag ON tag_id=tag.id WHERE tag_name='genre'"""
+        ):
+            if tag.strip():
+                genres[track_id].add(tag)
+    return rows, genres
+
+
+@lru_cache(maxsize=None)
+def cover(filename):
+    if not filename:
+        return None
+    try:
+        from PIL import Image, ImageOps
+        import mutagen
+        path = LIBRARY / filename
+        audio = mutagen.File(path)
+        pictures = list(getattr(audio, "pictures", []))
+        if hasattr(getattr(audio, "tags", None), "getall"):
+            pictures += audio.tags.getall("APIC")
+        if not pictures:
+            return None
+        picture = next((p for p in pictures if p.type == 3), pictures[0])
+        with Image.open(BytesIO(picture.data)) as image:
+            thumb = ImageOps.exif_transpose(image).convert("RGB")
+            thumb.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            thumb.save(buf, "JPEG", quality=88, optimize=True)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def credits(row):
+    try:
+        people = [p["name"] for p in json.loads(row["participants"] or "{}").get("artist", [])]
+        if people:
+            return set(people)
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {row["artist"]} if row["artist"] else set()
+
+
+def make_stats(rows, genres):
+    tracks = Counter()
+    artists = Counter()
+    albums = Counter()
+    tags = Counter()
+    hours = [0] * 24
+    days = Counter()
+    track_info, album_info = {}, {}
+    tagged = 0
+    for listen, when in rows:
+        hours[when.hour] += 1
+        days[when.date().isoformat()] += 1
+        track_id = listen["track_id"]
+        tracks[track_id] += 1
+        track_info[track_id] = [listen["title"] or "Canción no disponible",
+                                listen["artist"] or "Artista sin identificar", listen["path"]]
+        artists.update(credits(listen))
+        album_id = listen["album_id"]
+        if album_id and listen["album"]:
+            albums[album_id] += 1
+            album_info[album_id] = [listen["album"], listen["album_artist"] or listen["artist"] or "",
+                                    listen["path"]]
+        if genres[track_id]:
+            tagged += 1
+            tags.update(sorted(genres[track_id]))
+
+    def ranking(counter, info):
+        out = []
+        for index, (key, count) in enumerate(counter.most_common(10)):
+            title, subtitle, filename = info[key]
+            out.append([title, subtitle, count, filename if index == 0 else None])
+        return out
+
+    return dict(
+        total=len(rows), distinct=len(tracks), artist_count=len(artists), dates=len(days),
+        songs=ranking(tracks, track_info), albums=ranking(albums, album_info),
+        artists=[[name, "", count, None] for name, count in sorted(artists.items(), key=lambda pair: (-pair[1], pair[0].casefold()))[:10]],
+        top_day=list(days.most_common(1)[0]) if days else None,
+        hours=hours, genres=[[name, "", count, None] for name, count in tags.most_common(8)],
+        tagged=tagged,
+    )
+
+
+# --- Story, calendar and audio helpers. ---
+
+
+def spotify_ids():
+    return {entry["id"] for entry in json.loads(SPOTIFY.read_text()).values()} if SPOTIFY.exists() else set()
+
+
+def streak(days):
+    best = current = 0
+    start = best_start = best_end = previous = None
+    for day in sorted(days):
+        if previous is not None and day - previous == timedelta(days=1):
+            current += 1
+        else:
+            start, current = day, 1
+        if current > best:
+            best, best_start, best_end = current, start, day
+        previous = day
+    return [best, best_start.isoformat(), best_end.isoformat()]
+
+
+def has_synced_lyrics(audio, embedded):
+    sidecar = audio.with_suffix(".lrc")
+    if sidecar.is_file():
+        with sidecar.open(encoding="utf-8-sig", errors="replace") as lines:
+            if any(TIMESTAMP.match(line) and TIMESTAMP.sub("", line, count=1).strip() for line in lines):
+                return True
+    try:
+        records = json.loads(embedded or "[]") or []
+    except json.JSONDecodeError:
+        return False
+    return any(entry.get("synced") and any(line.get("value") for line in entry.get("line", []))
+               for entry in records)
+
+
+def library_snapshot(imported):
+    uri = DATAB.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute("SELECT id,path,suffix,lyrics FROM media_file WHERE NOT missing").fetchall()
+    formats = Counter(suffix.lower() for _, _, suffix, _ in rows)
+    synced = sum(has_synced_lyrics(LIBRARY / path, lyrics) for _, path, _, lyrics in rows)
+    return dict(total=len(rows), flac=formats["flac"], mp3=formats["mp3"],
+                synced=synced, spotify=len(imported.intersection(r[0] for r in rows)))
+
+
+def add_story(stats, data, first, imported, favorites):
+    daily = Counter(when.date() for _, when in data)
+    stats.update(start=min(daily).isoformat(), end=max(daily).isoformat(), streak=streak(daily))
+    by_month = Counter(when.strftime("%Y-%m") for _, when in data)
+    weekdays = [0] * 7
+    for day, count in daily.items():
+        weekdays[day.weekday()] += count
+    stats["months"] = sorted(by_month.items())
+    stats["weekdays"] = weekdays
+
+    artists, info = Counter(), {}
+    imports, tracks = Counter(), {}
+    for row, when in data:
+        for name in credits(row):
+            key = name.casefold()
+            if stats["start"] <= first[key] <= stats["end"]:
+                artists[key] += 1
+                info.setdefault(key, [name, first[key]])
+        track_id = row["track_id"]
+        if track_id in imported and row["title"]:
+            imports[track_id] += 1
+            tracks[track_id] = [row["title"], row["artist"], track_id in favorites]
+
+    first_list = sorted(artists.items(), key=lambda pair: (-pair[1], pair[0]))[:6]
+    stats["discoveries"] = [[*info[key], count] for key, count in first_list]
+    import_list = sorted(imports, key=lambda key: (-imports[key], tracks[key][0].casefold(), key))[:6]
+    stats["spotify"] = [[*tracks[key][:2], imports[key], tracks[key][2]] for key in import_list]
+    stats["new_artists"] = len(artists)
+    stats["spotify_tracks"] = len(imports)
+    stats["spotify_plays"] = sum(imports.values())
+
+
+def make_report(rows, genres):
+    credits_rows = credits
+    imported = spotify_ids()
+    with closing(sqlite3.connect(DATAB.as_uri() + "?mode=ro", uri=True)) as db:
+        favorites = {row[0] for row in db.execute(
+            "SELECT a.item_id FROM annotation a JOIN user u ON u.id=a.user_id "
+            "WHERE u.user_name=? AND item_type='media_file' AND starred", (ACCOUNT,))}
+    periods, first = defaultdict(list), {}
+    for row in rows:
+        when = datetime.fromtimestamp(row["submission_time"])
+        for name in credits_rows(row):
+            key = name.casefold()
+            day = when.date().isoformat()
+            first[key] = min(first.get(key, day), day)
+        for fmt in ("%Y", "%Y-%m"):
+            periods[when.strftime(fmt)].append((row, when))
+
+    stats_by_period, covers, keys = {}, {}, {}
+    for period, pairs in sorted(periods.items()):
+        stats = make_stats(pairs, genres)
+        add_story(stats, pairs, first, imported, favorites)
+        for category in ("songs", "albums"):
+            for rank in stats[category]:
+                filename = rank[3]
+                if filename not in keys:
+                    data = cover(filename)
+                    keys[filename] = None
+                    if data:
+                        key = f"c{len(covers)}"
+                        covers[key], keys[filename] = data, key
+                rank[3] = keys[filename]
+        stats_by_period[period] = stats
+    for period, stats in stats_by_period.items():
+        latest = stats["months"][-1][0]
+        first_of_month = date.fromisoformat(latest + "-01")
+        prior = (first_of_month - timedelta(days=1)).strftime("%Y-%m")
+        if prior in stats_by_period:
+            stats["monthly_leaders"] = [
+                [key, stats_by_period[key]["songs"][0][:3]] for key in (prior, latest)
+            ]
+    start = date.fromisoformat(min(stats["start"] for stats in stats_by_period.values()))
+    return dict(periods=stats_by_period, start=start.isoformat(), covers=covers,
+                updated=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                library=library_snapshot(imported))
+
+
+def excerpt(path, duration):
+    try:
+        sound = subprocess.check_output(
+            ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(min(45, int(duration * .25))),
+             "-i", str(path), "-map", "0:a:0", "-t", "10", "-ac", "2", "-ar", "44100",
+             "-c:a", "libmp3lame", "-b:a", "80k", "-f", "mp3", "-"], timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return "data:audio/mpeg;base64," + base64.b64encode(sound).decode() if sound else None
+
+
+def waveform(clip, bins=84):
+    """Sample the actual preview, not the full track, for the offline scrubber."""
+    try:
+        pcm = subprocess.check_output(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", "8000",
+             "-f", "s16le", "pipe:1"], input=base64.b64decode(clip.split(",", 1)[1]), timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    samples = array("h", pcm)
+    size = len(samples)
+    power = [sum(x*x for x in samples[i*size//bins:(i+1)*size//bins]) for i in range(bins)]
+    peak = max(power) or 1
+    return [round(100 * (p / peak) ** .58) for p in power]
+
+
+def calendar_data(rows, details):
+    # Local wall time, even when viewing the HTML in a different time zone.
+    # Track numbers are internal to this HTML file.
+    tracks, keys, days = [], {}, defaultdict(list)
+    for row in rows:
+        track = row["track_id"]
+        if track not in keys:
+            keys[track] = len(tracks)
+            tracks.append([row["title"] or "Canción no disponible", row["artist"] or "",
+                           round(details.get(track, (0, 0))[0], 3)])
+        local = datetime.fromtimestamp(row["submission_time"])
+        days[local.date().isoformat()].append([local.hour * 60 + local.minute, keys[track]])
+    return {"tracks": tracks, "days": days}
+
+
+def accent_color(art):
+    if not art:
+        return "#673858"
+    try:
+        from PIL import Image
+        with Image.open(BytesIO(base64.b64decode(art.split(",", 1)[1]))) as image:
+            sample = image.convert("RGB").resize((36, 36)).quantize(colors=8)
+            palette = sample.getpalette()
+            shades = [palette[index * 3:index * 3 + 3]
+                      for _, index in sorted(sample.getcolors(), reverse=True)]
+            chosen = next((rgb for rgb in shades if max(rgb) - min(rgb) >= 30 and max(rgb) >= 64), shades[0])
+            return "#{:02x}{:02x}{:02x}".format(*chosen)
+    except (ValueError, OSError, IndexError):
+        return "#673858"
+
+
+def report_data():
+    rows, genres = listening_history()
+    if not rows:
+        raise SystemExit("Todavía no hay escuchas con fecha.")
+    report = make_report(rows, genres)
+    uri = DATAB.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        details = {track: (max(float(duration or 0), 0), year)
+                   for track, duration, year in db.execute("SELECT id,duration,year FROM media_file")}
+
+    periods = defaultdict(list)
+    monthly_counts = defaultdict(Counter)
+    for row in rows:
+        when = datetime.fromtimestamp(row["submission_time"])
+        for fmt in ("%Y", "%Y-%m"):
+            periods[when.strftime(fmt)].append((row, when))
+        monthly_counts[when.strftime("%Y-%m")][row["track_id"]] += 1
+
+    sound, clip_keys = {}, {}
+    art_keys, art_colors = {}, {}
+    cover_lookup = {data: key for key, data in report["covers"].items()}
+
+    def artwork(row, small=False):
+        filename = row["path"]
+        if filename not in art_keys:
+            art = cover(filename) if filename else None
+            key = cover_lookup.get(art)
+            if art and key is None:
+                key = f"c{len(report['covers'])}"
+                cover_lookup[art] = key
+                if small:
+                    from PIL import Image
+                    with Image.open(BytesIO(base64.b64decode(art.split(",", 1)[1]))) as image:
+                        image.thumbnail((320, 320), Image.Resampling.LANCZOS)
+                        buf = BytesIO()
+                        image.save(buf, "JPEG", quality=85, optimize=True)
+                        art = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+                report["covers"][key] = art
+            art_keys[filename] = key
+        return art_keys[filename]
+
+    def featured(row, plays):
+        track = row["track_id"]
+        duration, _ = details.get(track, (0, 0))
+        if track not in clip_keys:
+            clip_keys[track] = None
+            filename = row["path"]
+            if filename and duration > 10:
+                root = LIBRARY.resolve()
+                path = (root / filename).resolve()
+                if path.is_relative_to(root) and path.is_file():
+                    clip = excerpt(path, duration)
+                    if clip:
+                        key = f"a{len(sound)}"
+                        sound[key], clip_keys[track] = clip, key
+        return [row["title"] or "Canción no disponible", row["artist"] or "", plays, clip_keys[track]]
+
+    report["calendar"] = calendar_data(rows, details)
+    track_credits = {row["track_id"]: credits(row) for row in rows}
+
+    for period, pairs in periods.items():
+        stats = report["periods"][period]
+        tracks, late, decades = Counter(), Counter(), Counter()
+        track_info = {}
+        active_seconds = 0
+        album_count = set()
+        for row, when in pairs:
+            track = row["track_id"]
+            tracks[track] += 1
+            track_info.setdefault(track, row)
+            if 0 <= when.hour < 6:
+                late[track] += 1
+            duration, year = details.get(track, (0, 0))
+            active_seconds += duration
+            if year and int(year) > 0:
+                decades[str(int(year) // 10 * 10)] += 1
+            if row["album_id"]:
+                album_count.add(row["album_id"])
+        leader, count = tracks.most_common(1)[0]
+        stats.update(featured=featured(track_info[leader], count), repeat=sum(c - 1 for c in tracks.values()),
+                     decades=sorted(decades.items(), key=lambda row: (-row[1], row[0])),
+                     minutes=round(active_seconds / 60), album_count=len(album_count),
+                     late_total=sum(late.values()), late=None)
+        if late:
+            track, plays = late.most_common(1)[0]
+            stats["late"] = featured(track_info[track], plays)
+            stats["late_cover"] = artwork(track_info[track])
+        cover_key = stats["songs"][0][3]
+        if cover_key not in art_colors:
+            art_colors[cover_key] = accent_color(report["covers"].get(cover_key))
+        stats["intro_color"] = art_colors[cover_key]
+        months = sorted(month for month in monthly_counts if month.startswith(period[:4]))
+        stats["interactive_top"] = []
+        for track, plays in tracks.most_common(5):
+            row = track_info[track]
+            stats["interactive_top"].append({
+                "song": featured(row, plays),
+                "cover": artwork(row),
+                "months": [[month, monthly_counts[month][track]] for month in months],
+            })
+        stats["song_covers"] = [artwork(track_info[t], small=True) for t, _ in tracks.most_common(10)]
+        stats["night_top"] = [
+            {"song": featured(track_info[t], count), "cover": artwork(track_info[t])}
+            for t, count in late.most_common(3)
+        ]
+        # Use the same tie order as the chronological artist/album charts.
+        by_artist, by_album, albums = defaultdict(Counter), defaultdict(Counter), Counter()
+        seen, daily_artists = set(), {}
+        for row, when in pairs:
+            t = row["track_id"]
+            for name in track_credits[t]:
+                by_artist[name][t] += 1
+                seen.add(name)
+            daily_artists[when.date()] = len(seen)
+            if row["album_id"] and row["album"]:
+                albums[row["album_id"]] += 1
+                by_album[row["album_id"]][t] += 1
+
+        def focus(counts):
+            popular = counts.most_common(3)
+            return {"cover": artwork(track_info[popular[0][0]], small=True), "distinct": len(counts),
+                    "songs": [[track_info[t]["title"] or "Canción no disponible", c] for t, c in popular]}
+
+        stats["artist_trend"] = list(daily_artists.values())
+        stats["artist_focus"] = [focus(by_artist[entry[0]]) for entry in stats["artists"]]
+        stats["album_focus"] = [focus(by_album[key]) for key, _ in albums.most_common(10)]
+    report["audio"] = sound
+    report["waves"] = {key: waveform(clip) for key, clip in sound.items()}
+    return report
+
+
+TEMPLATE = r"""<!doctype html>
+<!-- Wrapped interactivo: comparación local -->
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101014">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'">
+  <title>Wrapped Fusión</title>
+  <!-- Inspiración: https://github.com/BernardoGiordano/rewind y https://github.com/mdeik/Navidrome-Wrapped.
+MIT License
+
+Copyright (c) 2025 Matthew Deik
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+  -->
+  <style>:root {
+  color-scheme: dark;
+  --base: #101014;
+  --surface: #1b1b22;
+  --inset: #13131a;
+  --raised: #292832;
+  --border: #33333e;
+  --ink: #fcfaf6;
+  --muted: #bcbac9;
+  --lime: #d4ff64;
+  --iris: #b69bff;
+  --pink: #ff90b8;
+  --aqua: #63e6d4;
+  --focus: #fff;
+  --gap: clamp(.8rem,1.45vw,1.3rem);
+  --pad: clamp(1rem,2.15vw,2rem);
+  --radius: 1.3rem;
+  --display: "Inter Display",Inter,system-ui,sans-serif;
+  font: 100%/1.5 Inter,system-ui,sans-serif;
+  color: var(--ink);
+  background: var(--base);
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, ol, fieldset { margin: 0 }
+ol, fieldset, legend { padding: 0; list-style: none; border: 0; min-width: 0 }
+body { -webkit-font-smoothing: antialiased; overflow-wrap: anywhere }
+h1,h2,h3 { font-family: var(--display); text-wrap: balance; font-weight: 750; line-height: 1.15; letter-spacing: -.025em }
+h2 { font-size: clamp(1.45rem,2vw,1.75rem) }
+h3 { font-size: 1.15rem }
+p { text-wrap: pretty }
+button, input, select, a { font: inherit; color: inherit }
+button, input, select { background: none; border: 0; padding: 0; min-width: 0 }
+button, select, a, summary, input[type=range], .hour { cursor: pointer; touch-action: manipulation }
+button { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; min-height: 2.75rem }
+button:disabled { cursor: default }
+button:disabled:not(.day) { opacity: .4 }
+button, a, summary { transition: color .16s, background-color .16s, border-color .16s }
+a { text-decoration: none }
+:focus-visible, .picker:has(select:focus-visible), .scrub:focus-within, .hour:has(:focus-visible) {
+  outline: 3px solid var(--focus); outline-offset: 3px; box-shadow: 0 0 0 3px #101014;
+}
+main:focus { outline: none; box-shadow: none }
+::selection { background: var(--lime); color: var(--base) }
+img { display: block; object-fit: cover; outline: 1px solid #ffffff1a; outline-offset: -1px }
+.icon { width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0 }
+.small { width: 1rem; height: 1rem }
+.reverse, .reverse-dir .icon, :dir(rtl) .next-dir .icon, :dir(rtl) .directional { transform: scaleX(-1) }
+:dir(rtl) .reverse-dir .icon, :dir(rtl) .directional.reverse { transform: none }
+.symbols, .sr, .skip:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+.skip:focus { position: fixed; z-index: 5; inset-block-start: 1rem; inset-inline-start: 1rem; padding: .7rem 1rem; background: var(--base) }
+.wrap { width: min(91%,76rem); margin-inline: auto; padding-block-end: 2rem }
+.header, .row, .stepper, footer { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; justify-content: space-between }
+.header { padding-block: clamp(1rem,2vw,1.7rem) 0; margin-block-end: 1.5rem }
+.brand { display: inline-flex; align-items: center; margin-inline-end: auto; font: 800 1.55rem/1.1 var(--display); letter-spacing: -.045em; min-height: 2.75rem }
+.brand strong { font-weight: 850 }
+.brand em { font-weight: 550; color: var(--iris); margin-inline-start: .25em }
+.brand svg { width: 2.28rem; height: 2.28rem; margin-inline-end: .45rem; color: var(--lime) }
+.picker, .story-toggle, .primary, .stepper button {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 2.75rem;
+  padding: .55rem 1rem; gap: .55rem; border-radius: 3rem; background: var(--surface);
+  border: 1px solid #41404c; font-size: .9rem; font-weight: 600; line-height: 1.3;
+}
+.picker { position: relative; cursor: pointer; transition: background-color .16s }
+.picker select { position: absolute; inset: 0; width: 100%; height: 100%; font-size: 1rem; opacity: 0 }
+option,optgroup { color: var(--ink); background: var(--surface) }
+.picker .small { margin-inline-start: .2rem }
+.primary, .play { background: var(--lime); color: var(--base); border-color: transparent; font-weight: 750 }
+.primary .icon { stroke-width: 2.25 }
+nav { display: flex; align-items: center; width: 100%; gap: clamp(1.35rem,2.7vw,2.45rem); border-bottom: 1px solid var(--border); overflow-wrap: normal }
+.nav-link { position: relative; color: var(--muted); font-weight: 550; font-size: clamp(.875rem,1.16vw,.96rem); padding-block: .92rem 1.05rem }
+.nav-link[aria-current] { color: var(--lime) }
+.nav-link[aria-current]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 3px; background: var(--lime); border-radius: 4px }
+.chapter-picker, #story-progress { display: none }
+.story-mode :is(nav,.chapter-picker,.card-link) { display: none }
+.story-mode #story-progress { display: block; margin-block: -.05rem 1.25rem; height: 4px }
+.story-mode main { touch-action: pan-y pinch-zoom }
+main { display: grid; gap: var(--gap); grid-template-columns: minmax(0,1fr) }
+main > *, .split > *, .row > *, .feature > *, .song-row > *, .choose > * { min-width: 0 }
+.page-head { padding-block: 1rem .5rem; display: grid; gap: .75rem }
+.page-title { font-size: clamp(2.6rem,5.4vw,4.75rem); font-weight: 850; line-height: 1.03; letter-spacing: -.045em }
+.kicker { color: var(--lime); font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .13em; line-height: 1.4 }
+.note, small, footer { color: var(--muted); font-size: .875rem; line-height: 1.5 }
+.page-head .note { max-width: 72ch; font-size: 1rem }
+.row { gap: .5rem 1rem }
+.split { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--gap) }
+.surface, .metric, .month-link, .collection {
+  background: var(--surface); border-radius: var(--radius); padding: var(--pad);
+  border: 1px solid #ffffff0e;
+}
+.text-link, .peak-link { color: var(--lime); font-weight: 600; font-size: .875rem; display: inline-flex; align-items: center; gap: .45rem; min-height: 2.5rem }
+.text-link .icon { stroke-width: 2.25 }
+.stepper { margin-block: 1.5rem; gap: .55rem; flex-wrap: nowrap }
+#progress { color: var(--muted); text-align: center; font-size: .875rem; font-variant-numeric: tabular-nums }
+footer { border-top: 1px solid var(--border); padding-block-start: 1rem; column-gap: 1.5rem; justify-content: flex-start; font-size: .8125rem }
+footer a { display: inline-flex; align-items: center; min-height: 2.5rem; gap: .3rem }
+footer button { margin-inline-start: auto }
+.switch { width: 2.2rem; height: 1.26rem; border-radius: 2rem; display: flex; align-items: center; background: #555461; padding: .16rem; flex-shrink: 0 }
+.switch::before { content: ""; background: var(--ink); width: .94rem; height: .94rem; border-radius: 50% }
+[aria-pressed=true] .switch { justify-content: end; background: var(--lime) }
+[aria-pressed=true] .switch::before { background: var(--base) }
+
+/* The jacket and record are drawn independently so the label can turn with playback. */
+.poster {
+  --glow: #956bff; --shade: #6133c3; --floor: #211342; --start: #241642;
+  --accent: var(--lime); --wire: #e6d9ff;
+  container-type: inline-size; display: grid; grid-template-columns: 46% 54%; align-items: center;
+  position: relative; isolation: isolate; overflow: hidden; border-radius: 1.75rem;
+  background: radial-gradient(ellipse 54% 110% at 72% 43%,var(--glow),transparent 70%),
+    linear-gradient(111deg,var(--start) 4%,var(--floor) 29%,var(--shade) 73%,#432084 104%);
+  box-shadow: inset 0 0 0 1px #ffffff18;
+}
+[data-page=night] .poster {
+  --glow: #375cd2; --shade: #202367; --floor: #12122f; --start: #111732;
+  --wire: #a6daff; --accent: var(--aqua);
+  background: radial-gradient(ellipse 50% 130% at 76% 45%,var(--glow),transparent 72%),
+    linear-gradient(132deg,var(--start),var(--floor) 36%,var(--shade) 77%,#1b1940);
+}
+.poster::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; opacity: .12; pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' width='180' height='180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath filter='url(%23n)' opacity='.95' d='M0 0h180v180H0z'/%3E%3C/svg%3E");
+}
+.contours { position: absolute; inset: 0; width: 100%; height: 100%; stroke: var(--wire); opacity: .34; stroke-width: .9; fill: none; z-index: -1; pointer-events: none; mask-image: linear-gradient(to right,transparent 32%,black 62%) }
+.headline, .deck { margin-inline-start: 4.2cqi; position: relative; min-width: 0 }
+.headline { padding-block-start: clamp(1.75rem,3.45cqi,2.65rem); align-self: end; z-index: 1 }
+.poster .kicker { color: #eddefe; font-size: clamp(.72rem,1.1cqi,.84rem); display: flex; align-items: center; gap: .7rem; letter-spacing: .14em; margin-block-end: 1.25cqi }
+.poster .kicker::before { content:""; width: 1.8rem; height: 2px; background: var(--accent) }
+.poster h1 { font: 900 8.25cqi/.99 var(--display); letter-spacing: -.016em; word-spacing: .035em; text-wrap: initial }
+.second-line { display: block; font-size: var(--adjust,1em) }
+.underlined { position: relative; display: inline-block; color: var(--accent) }
+.underlined svg { position: absolute; inset-inline-start: -1%; bottom: -.14em; width: 105%; height: .17em; fill: currentColor; transform: rotate(-2deg) }
+.artwork {
+  direction: ltr; grid-column: 2; grid-row: 1/span 2; position: relative; width: 100%;
+  aspect-ratio: 1.51; pointer-events: none; user-select: none;
+}
+.sleeve, .disc { position: absolute; aspect-ratio: 1 }
+.sleeve {
+  width: 49%; inset: 13% auto auto 10%; transform: rotate(-9deg); border-radius: 1.3%;
+  box-shadow: 1px 1px 0 #ada4bc,3px 5px 12px #190d3c52,10px 23px 30px -10px #170d31a1;
+}
+.cover, .jacket { width: 100%; height: 100%; border-radius: inherit }
+.cover { background: #eeeaf4; position: relative; overflow: hidden }
+.cover::after { content:""; position: absolute; inset:0; background: linear-gradient(90deg,#0001,#fff2 .5%,#0001 1%,transparent 2%),linear-gradient(112deg,#ffffff14,transparent 68%,#39274710); box-shadow: inset 0 0 0 1px #0001 }
+.barcode { position: absolute; right: 6%; bottom: 6%; width: 19%; height: 5%; background: repeating-linear-gradient(90deg,#1b1920 0 2%,transparent 2% 4%,#1b1920 4% 8%,transparent 8% 11%,#1b1920 11% 12%,transparent 12% 16%); opacity: .8 }
+.stamp {
+  position: absolute; inset: auto auto 7% -11%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  width: 29%; aspect-ratio: 1; background: var(--accent); color: #15131d; transform: rotate(-8deg);
+  clip-path: polygon(50% 0,57% 6%,65% 2%,70% 10%,79% 9%,82% 18%,91% 21%,90% 30%,98% 35%,94% 43%,100% 50%,94% 57%,98% 65%,90% 70%,91% 79%,82% 82%,79% 91%,70% 90%,65% 98%,57% 94%,50% 100%,43% 94%,35% 98%,30% 90%,21% 91%,18% 82%,9% 79%,10% 70%,2% 65%,6% 57%,0 50%,6% 43%,2% 35%,10% 30%,9% 21%,18% 18%,21% 9%,30% 10%,35% 2%,43% 6%);
+  font: 850 1.03cqi/1 var(--display); letter-spacing: .06em;
+}
+.stamp strong { font: 900 3.15em/.94 var(--display); letter-spacing: -.045em }
+.disc { width: 49%; left: 43%; top: 11%; border-radius: 50%; box-shadow: 6px 20px 26px -3px #160d35a6, 2px 2px 1px #130932 }
+.platter {
+  width: 100%; height: 100%; border-radius: inherit; display: grid; place-items: center;
+  background: radial-gradient(circle,transparent 0 24%,#0a081388 24.3% 27%,transparent 27.4% 42%,#0007 42.4% 43%,transparent 43.2% 56%,#0007 56.4% 57%,transparent 57.4% 68.5%,#000c 69%),
+    repeating-radial-gradient(circle,#03030a66 0 1px,transparent 1.2px 2px,#ffffff18 2.2px 2.7px),
+    conic-gradient(from -32deg,#08080c,#3f3f4c 48deg,#11101a 70deg,#090911 114deg,#22212e 129deg,#5a5766 164deg,#191921 181deg,#0d0d11 230deg,#6a6672 308deg,#08080c);
+  box-shadow: inset 0 0 0 1px #ffffff4d,inset 0 0 0 4px #090911;
+}
+.label-art { position: relative; display: grid; width: 33%; aspect-ratio: 1; border-radius: 50%; place-items: center; color: #211732; background: var(--accent); border: 1px solid #0005; box-shadow: 0 0 0 4px #09090d }
+.label-art::before { content:""; position: absolute; width: 8%; aspect-ratio: 1; border-radius: 50%; background: #180c27; box-shadow: 0 0 0 1px #0005 }
+.label-art svg { width: 32%; height: 65%; color: inherit }
+.label-art b { font-size: .72cqi; letter-spacing: .16em }
+.glint { position: absolute; width: 9%; aspect-ratio: 1; height: auto; color: var(--ink) }
+.g1 { left: -4%; top: 17%; color: var(--accent); transform: rotate(12deg) }
+.g2 { left: 88%; top: 9%; width: 5.5%; transform: rotate(-9deg) }
+.g3 { left: 84%; top: 82%; width: 7%; color: var(--accent) }
+.g4 { left: 1%; top: 60%; width: 3% }
+:dir(rtl) > .contours { transform: scaleX(-1) }
+[dir=rtl] .artwork { transform: scaleX(-1) }
+[dir=rtl] .cover, [dir=rtl] .stamp > *, [dir=rtl] .label-art { transform: scaleX(-1) }
+
+/* The transport remains usable when playback is paused. */
+.deck { grid-column: 1; width: min(33cqi,25rem); min-width: min(100% - 4.2cqi,18rem); padding-block: max(1.7rem,2.55cqi) 2.5cqi; align-self: start }
+.transport,.timeline,.skip-buttons,.track, .preview-control { display: flex; align-items: center }
+.transport { gap: clamp(.5rem,1.2cqi,1rem) }
+.play, .mini-play, .round, #close-day { border-radius: 50%; flex-shrink: 0 }
+.play { width: clamp(3rem,4.55cqi,3.55rem); aspect-ratio: 1; background: var(--accent) }
+.play .icon { width: 47%; height: 47% }
+.track { align-items: start; flex-direction: column; gap: .12rem; min-width: 0 }
+.track strong { font-size: clamp(1rem,1.46cqi,1.15rem); line-height: 1.35 }
+.track span { font-size: .84rem; color: #ece3fc }
+.skip-buttons { margin-inline-start: auto; flex-shrink: 0 }
+.skip-buttons button { width: 2.45rem; border-radius: 50% }
+.skip-buttons .icon { width: 1.1rem; height: 1.1rem }
+.timeline { gap: 1rem; margin-block-start: .35rem }
+.time { font-size: .8rem; color: #f2eaff; font-weight: 550; font-variant-numeric: tabular-nums; flex: none; white-space: nowrap }
+.scrub { position: relative; display: flex; align-items: center; width: 100%; height: 2.75rem; border-radius: .35rem; isolation: isolate }
+.scrub svg { width: 100%; height: 1.7rem; fill: #b9a6ee }
+.scrub .played { fill: var(--accent) }
+.scrub input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; touch-action: pan-y }
+.audio-status:not(:empty) { font-size: .875rem; margin-block-start: .4rem }
+
+/* Listening summary and calendar. */
+.metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--gap) }
+.metric {
+  --tone: var(--lime); padding: clamp(1rem,1.75vw,1.45rem); display: grid;
+  grid-template-columns: auto minmax(0,1fr); gap: .6rem; align-items: end; border-radius: 1.1rem;
+}
+.metric:nth-child(2) { --tone: var(--iris) }
+.metric:nth-child(3) { --tone: var(--pink) }
+.metric:nth-child(4) { --tone: var(--aqua) }
+.metric-label { grid-column: 1/-1; display: flex; align-items: center; gap: .6rem; color: #dddce5; font-size: .9rem; font-weight: 500 }
+.metric-label .icon,.spark { color: var(--tone) }
+.value { font: 780 clamp(1.85rem,3.15vw,2.85rem)/1.05 var(--display); letter-spacing: -.04em; font-variant-numeric: tabular-nums }
+.time-value { font-size: clamp(1.3rem,2.35vw,2.25rem); line-height: 1.22; align-self: center; white-space: nowrap }
+.spark { justify-self: end; width: min(100%,6.25rem); height: 2.65rem }
+.home-split { grid-template-columns: minmax(0,1.15fr) minmax(0,1fr) }
+.short-list, .pairs { margin-block-start: .55rem }
+.short-list li + li,.pairs li + li,.songs > li + li,#day-songs > li + li { border-top: 1px solid var(--border) }
+.song-row, .choose { display: grid; grid-template-columns: 2ch 3rem minmax(0,1fr) auto auto; gap: clamp(.55rem,1.1vw,1rem); align-items: center; text-align: start; padding-block: .85rem }
+.short-list li:last-child .song-row { padding-block-end: .25rem }
+.position { font: 650 .9rem/1.4 var(--display); color: var(--muted); font-variant-numeric: tabular-nums }
+.thumb { width: 100%; height: auto; aspect-ratio: 1; border-radius: .45rem }
+.placeholder { display: grid; place-items: center; color: var(--iris); background: #2e254a }
+.pair { display: grid; gap: .15rem; min-width: 0 }
+.pair strong { font-weight: 650; line-height: 1.35; font-size: 1rem }
+.pair small { font-size: .855rem }
+.pair small:empty { display: none }
+.count, #day-songs time { font-variant-numeric: tabular-nums; font-size: .86rem; color: var(--muted); white-space: nowrap }
+.mini-play, .round, #close-day { background: var(--raised); width: 2.75rem }
+.mini-play .icon { width: 1.03rem }
+.mini-play.playing,.preview-control .mini-play { color: var(--base); background: var(--lime) }
+.preview-control { gap: .7rem; margin-block-start: 1.5rem }
+.cal-nav, .peak, .streak { display: flex; align-items: center; gap: .7rem }
+.cal-nav h3 { font: 600 .9rem/1.35 Inter,system-ui,sans-serif; text-align: center; min-width: 8.25rem; letter-spacing: normal }
+.cal-nav h3::first-letter,.month-link h3::first-letter,#day-title::first-letter,.card-actions h2::first-letter { text-transform: uppercase }
+.cal-nav { gap: .3rem }
+.round { width: 2.5rem; min-height: 2.5rem; background: transparent }
+.round .icon { width: 1rem }
+.calendar-view .note { margin-block-start: .6rem }
+.calendar { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: .4rem; margin-block: 1rem .4rem; font-variant-numeric: tabular-nums }
+.weekday { text-align: center; font-size: .78rem; font-weight: 600; color: var(--muted); padding-block-end: .25rem }
+.day { min-height: 2.35rem; border-radius: .55rem; background: #272730; color: #9e9daa; font-size: .84rem }
+.day:enabled { color: #161228; font-weight: 750; box-shadow: inset 0 0 0 1px #fff3 }
+.day[data-level="1"] { background: #9e8adf }
+.day[data-level="2"] { background: #b69bfc }
+.day[data-level="3"] { background: #d6bbff }
+.day[data-level="4"] { background: var(--lime) }
+.peak, .streak { gap: .5rem; font-size: .875rem }
+.peak { flex-wrap: wrap; row-gap: 0 }
+.peak-link { text-decoration: underline; text-underline-offset: .22em }
+.streak { color: var(--muted); line-height: 1.5 }
+.streak .icon { color: var(--pink) }
+.section { padding-block: 1.25rem .45rem }
+.months { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(18rem,100%),1fr)); gap: var(--gap); margin-block-start: 1.1rem }
+.month-link .icon { color: var(--lime) }
+.month-link .note { margin-block-start: .25rem }
+.month-leader { display: grid; grid-template-columns: 3.25rem minmax(0,1fr); align-items: center; gap: 1rem; margin-block-start: 1.25rem }
+
+/* Day history. */
+body:has(dialog[open]) { overflow: hidden }
+dialog {
+  width: min(35rem,94vw); max-width: 100%; max-height: 90dvh; padding: 0;
+  border: 1px solid #484757; border-radius: var(--radius); background: var(--surface);
+  color: var(--ink); box-shadow: 0 1rem 5rem #0007; overscroll-behavior: contain;
+}
+dialog[open] { display: flex; flex-direction: column }
+dialog::backdrop { background: #05050ad4 }
+.dialog-head { padding: var(--pad) var(--pad) .7rem }
+.dialog-head .row { flex-wrap: nowrap; margin-block-end: .4rem }
+#day-title { font-size: clamp(1.28rem,4vw,1.6rem) }
+.search { display: flex; align-items: center; gap: .7rem; background: var(--inset); border: 1px solid #848390; padding: .65rem .85rem; border-radius: .8rem; margin-block-start: 1rem }
+.search input { width: 100%; font-size: 1rem }
+.search input::placeholder { color: var(--muted) }
+.search:focus-within { border-color: var(--lime); box-shadow: 0 0 0 1px var(--lime) }
+.search input:focus { outline: transparent solid 2px; box-shadow: none }
+#day-results:not(:empty) { margin-block-start: .6rem }
+#day-scroll { overscroll-behavior: contain; overflow-y: auto; padding: 0 var(--pad) var(--pad) }
+#day-scroll:focus-visible { outline-offset: -4px; box-shadow: none }
+#day-songs li { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: baseline; gap: 1rem; padding-block: .8rem }
+#day-songs time { color: var(--iris) }
+
+/* Focused rankings, hours and collection. */
+summary { display: block; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary .icon { color: var(--muted) }
+details[open] summary .icon { transform: rotate(180deg) }
+.songs { padding-block: .5rem }
+.songs .song-row { grid-template-columns: 2ch 3.6rem minmax(0,1fr) auto 2rem }
+.songs .song-row .icon { justify-self: center }
+.songs > li:first-child .position { color: var(--lime) }
+.track-detail { display: grid; grid-template-columns: minmax(0,26%) minmax(0,1fr); align-items: center; gap: var(--pad); padding: var(--pad); background: var(--inset); border-radius: 1rem; margin-block: .5rem 1rem }
+.detail-art { width: 100%; height: auto; aspect-ratio: 1; border-radius: .75rem; box-shadow: 0 .5rem 1rem #0002 }
+.track-graph { min-width: 0 }
+.ranks { align-items: start }
+.selectors { padding: .75rem }
+.choose { width: 100%; border-radius: .75rem; padding: .75rem }
+.choose[aria-pressed=true] { background: #373048; box-shadow: inset 3px 0 0 var(--iris) }
+:dir(rtl) .choose[aria-pressed=true] { box-shadow: inset -3px 0 0 var(--iris) }
+.choose[aria-pressed=true] .position { color: var(--iris) }
+.focus-card { position: sticky; top: 1rem; background: linear-gradient(145deg,#322750,var(--surface) 78%) }
+.feature { display: grid; grid-template-columns: minmax(0,35%) minmax(0,1fr); gap: 1.4rem; align-items: center; margin-block: 1.5rem 2rem }
+.feature h2 { font-size: clamp(1.7rem,3.2vw,2.75rem) }
+.feature .note { margin-block-start: .6rem }
+.focus-card > .note { margin-block-start: 1.5rem }
+.bars { display: grid; gap: 1.2rem; margin-block-start: 1.35rem }
+.bar-label, .pairs li { display: flex; gap: .75rem; justify-content: space-between; align-items: baseline; font-size: .95rem; font-weight: 550 }
+.bar-label span:first-child { min-width: 0 }
+.bars i { display: block; margin-block-start: .5rem; background: #ffffff12; border-radius: 1rem; height: .55rem; overflow: hidden }
+.bars i::before { content: ""; display: block; height: 100%; border-radius: inherit; width: var(--bar); background: var(--tone,var(--iris)) }
+.pairs li { padding-block: 1rem }
+.hours { display: grid; grid-template-columns: repeat(24,minmax(0,1fr)); gap: .35rem }
+.hours legend { font-weight: 650; margin-block-end: 1rem }
+.hour { display: grid; text-align: center; gap: .5rem; color: var(--muted); font-size: .8rem; border-radius: .4rem; font-variant-numeric: tabular-nums }
+.hour-slot { background: #ffffff08; height: 9.5rem; display: flex; align-items: end; border-radius: .4rem }
+.hour i { background: var(--iris); width: 100%; border-radius: .4rem; min-height: 2px }
+.hour:has(:checked) i { background: var(--lime) }
+.hour:has(:checked) span { font-weight: 800; color: var(--lime); text-decoration: underline; text-underline-offset: .25rem }
+.hour-status { color: var(--lime); text-align: center; margin-block-start: 1rem; font-weight: 650; font-variant-numeric: tabular-nums }
+.collection { background: linear-gradient(145deg,#4d2f8b,#211733); display: flex; flex-direction: column; justify-content: center; gap: .75rem }
+.collection .icon { height: 3rem; width: 3rem; color: var(--lime); stroke-width: 1.5 }
+.collection .value { font-size: clamp(3.6rem,8vw,7rem); color: var(--lime) }
+.meter + .meter { margin-block-start: 1.75rem }
+progress { display: block; border: 0; border-radius: 1rem; background: #ffffff14; accent-color: var(--lime); width: 100%; height: .6rem; margin-block-start: .65rem; overflow: hidden }
+progress::-webkit-progress-bar { background: transparent }
+progress::-webkit-progress-value { background: var(--lime); border-radius: 1rem }
+progress::-moz-progress-bar { background: var(--lime); border-radius: 1rem }
+.share-sheet { display: flex; justify-content: center; flex-wrap: wrap; align-items: center; gap: 2rem 6vw; background: radial-gradient(ellipse at 26% 50%,#463372,transparent 66%),var(--surface); padding: var(--pad); border-radius: var(--radius) }
+.preview { width: min(100%,22rem,42vh); box-shadow: 0 1rem 2.5rem #0005; border-radius: .9rem; overflow: hidden }
+.preview img { height: auto; width: 100% }
+.card-actions { max-width: 21rem; display: grid; gap: .75rem; justify-items: start }
+.card-actions h2 { font-size: clamp(2.1rem,3.5vw,3.2rem) }
+.download { min-height: 3.25rem; margin-block-start: .75rem }
+
+@media (hover:hover) {
+  .picker:hover,.story-toggle:hover,.stepper button:enabled:hover,.round:enabled:hover,.mini-play:not(.playing):hover,
+  .month-link:hover,.choose[aria-pressed=false]:hover,#close-day:hover { background-color: #353443 }
+  .primary:hover,.play:hover,.day:enabled:hover { background-color: #f1ffbf; color: var(--base) }
+  .preview-control .mini-play:hover { color: var(--ink) }
+  .skip-buttons button:hover { background: #ffffff20 }
+  .text-link:hover,.peak-link:hover,footer :is(a,button):hover,.nav-link:not([aria-current]):hover { color: var(--ink) }
+  .day:enabled:hover,.hour:hover .hour-slot { outline: 2px solid var(--ink); outline-offset: 1px }
+  summary:hover .pair strong { color: var(--lime) }
+}
+@media (prefers-reduced-motion:no-preference) {
+  body:not(.less-motion) :is(.page-head,.poster,.reveal,.metric) { animation: enter .36s var(--delay,0ms) cubic-bezier(.15,.75,.25,1) backwards }
+  body:not(.less-motion) .disc { animation: slide-disc .78s .1s ease-out backwards }
+  body:not(.less-motion) .platter { animation: spin 6s linear infinite paused }
+  body:not(.less-motion) .playing .platter { animation-play-state: running }
+  body:not(.less-motion) .bars i::before { transform-origin: left; animation: grow .5s ease-out }
+  body:not(.less-motion) :dir(rtl) .bars i::before { transform-origin: right }
+  body:not(.less-motion) dialog[open] { animation: enter .18s ease-out }
+  @keyframes enter { from { opacity: 0; transform: translateY(.65rem) } }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  @keyframes slide-disc { from { transform: translateX(-50%) rotate(-18deg) } }
+  @keyframes grow { from { transform: scaleX(0) } }
+}
+@media (forced-colors:active) {
+  .surface,.metric,.poster,.picker,.day,.choose[aria-pressed=true] { border: 1px solid ButtonText }
+  .day:enabled,.nav-link[aria-current] { text-decoration: underline }
+  .scrub input,.picker select { opacity: 1 }
+  .picker select { position: static }
+  .picker > :not(select) { display: none }
+}
+@media (max-width:65rem) {
+  .wrap { width: 93% }
+  nav { display: none }
+  .chapter-picker { display: inline-flex }
+  .header { margin-block-end: 1rem; gap: .5rem }
+  .metric { padding: 1rem }
+  .metric-label { font-size: .85rem }
+  .metric .spark { height: 2.1rem }
+  .home-split { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .song-row { grid-template-columns: 1.45rem 2.85rem minmax(0,1fr) auto; gap: .2rem .65rem }
+  .short-list .position,.short-list .thumb,.short-list .mini-play { grid-row: 1/3 }
+  .short-list .mini-play { grid-column: 4 }
+  .short-list .count { grid-column: 3; font-size: .8rem }
+  .cal-nav h3 { min-width: unset }
+}
+@media (max-width:55rem) {
+  .card-link { width: 2.75rem; padding-inline: 0 }
+  .card-link span { display: none }
+  .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .value { font-size: 2.15rem }
+  .time-value { font-size: 1.65rem }
+  .poster { grid-template-columns: 48% 52% }
+  .deck { width: 42cqi }
+  .transport { gap: .55rem }
+  .skip-buttons button { width: 2.15rem }
+  .artwork { aspect-ratio: 1.35 }
+  .sleeve, .disc { width: 53% }
+  .sleeve { left: 8% }
+  .disc { left: 41% }
+  .hours { grid-template-columns: repeat(12,minmax(0,1fr)); row-gap: 1.5rem }
+  .hour-slot { height: 6rem }
+  .choose { grid-template-columns: 2ch 2.6rem minmax(0,1fr) auto auto; gap: .5rem }
+}
+@media (max-width:48rem) {
+  .header { display: grid; grid-template-columns: minmax(0,auto) 2.75rem minmax(0,1fr); column-gap: .65rem }
+  body:not(.story-mode) .brand { grid-column: 1/3 }
+  .date-picker { grid-column: 3; justify-self: end }
+  .chapter-picker { justify-content: space-between }
+  .story-mode .header { grid-template-columns: minmax(0,1fr) auto }
+  .story-mode .date-picker { grid-column: 2 }
+  .story-mode .story-toggle { grid-column: 1/-1 }
+  .brand { font-size: clamp(1.17rem,4.95vw,1.5rem) }
+  .brand svg { width: 1.85rem; height: 1.85rem; margin-inline-end: .27rem }
+  .split { grid-template-columns: minmax(0,1fr) }
+  .short-list .song-row { grid-template-columns: 2ch 3rem minmax(0,1fr) auto auto; gap: .7rem }
+  .short-list .song-row > * { grid-area: auto }
+  .choose { grid-template-columns: 2ch 3rem minmax(0,1fr) auto auto; gap: .9rem }
+  .focus-card { position: static }
+  .share-sheet { gap: 1.2rem; flex-direction: column }
+  .card-actions { text-align: center; justify-items: center }
+  .preview { width: min(100%,18rem,46vh) }
+  .calendar { gap: .45rem }
+  .day { min-height: 2.65rem }
+}
+@media (max-width:43rem) {
+  :root { --radius: 1rem; --gap: .75rem }
+  .wrap { width: calc(100% - 2rem) }
+  .header { padding-block-start: .7rem; margin-block-end: .9rem }
+  .picker,.story-toggle { padding-inline: .85rem; gap: .4rem; font-size: .85rem }
+  .poster { grid-template-columns: minmax(0,1fr); border-radius: 1.25rem; background: radial-gradient(ellipse 98% 51% at 63% 52%,var(--glow),transparent 92%),linear-gradient(140deg,var(--start) 22%,var(--shade) 55%,var(--floor) 85%) }
+  .headline, .deck { margin-inline: 0; text-align: center; justify-self: center; width: 90% }
+  .headline { padding-block-start: 1.5rem }
+  .poster .kicker { justify-content: center; font-size: .68rem; margin-block-end: .7rem }
+  .poster .kicker::before { display: none }
+  .poster h1 { font-size: min(15.4cqi,4.3rem) }
+  .artwork { grid-area: auto; width: min(91%,25rem); aspect-ratio: 1.43; margin: .7rem auto .1rem }
+  .sleeve, .disc { width: 51% }
+  .stamp { font-size: min(1.95cqi,.54rem) }
+  .label-art b { font-size: min(1.06cqi,.3rem) }
+  .g1 { left: 0; top: 8% }
+  .g4 { left: 0; top: 53% }
+  .contours { height: 55%; top: 24%; width: 165%; inset-inline-start: -63%; mask-image: linear-gradient(transparent,black 25% 82%,transparent) }
+  .deck { min-width: 0; width: min(88%,24rem); padding-block: .5rem .85rem; text-align: start }
+  .transport { gap: .75rem }
+  .skip-buttons button { width: 2.35rem }
+  .timeline { margin-block-start: .2rem; gap: .75rem }
+  .track strong { font-size: 1rem }
+  .metric { padding: 1rem; gap: .55rem; border-radius: 1rem }
+  .metric-label { font-size: .83rem; gap: .45rem }
+  .metric-label .icon { width: 1.08rem }
+  .value { font-size: clamp(1.6rem,6.8vw,2.2rem) }
+  .time-value { font-size: clamp(1.2rem,5.55vw,1.7rem) }
+  .metric .spark { height: 1.7rem }
+  .stepper button { padding: .55rem .85rem }
+  footer { gap: .5rem 1rem }
+  footer #updated { width: 100% }
+  .track-detail { padding: .9rem; grid-template-columns: minmax(0,1fr) }
+  .track-detail .detail-art { width: min(100%,12rem); margin-inline: auto }
+  .page-head .note { font-size: .93rem }
+}
+@media (max-width:32rem) {
+  .header { gap: .5rem }
+  .date-picker .icon:first-child { display: none }
+  .picker,.story-toggle { font-size: .815rem; padding-inline: .7rem }
+  .chapter-picker { justify-content: center; gap: .2rem }
+  .picker .small { margin-inline-start: 0 }
+  .story-toggle .icon { width: 1.05rem }
+  .short-list .song-row,.songs .song-row { grid-template-columns: 2ch 2.75rem minmax(0,1fr) 2.75rem; gap: .12rem .55rem }
+  :is(.short-list,.songs) .song-row :is(.position,.thumb,.mini-play,.icon) { grid-row: 1/3 }
+  :is(.short-list,.songs) .song-row .count { grid-column: 3; font-size: .79rem }
+  :is(.short-list,.songs) .song-row :is(.mini-play,.icon) { grid-column: 4 }
+  .pair strong { font-size: .93rem }
+  .pair small,.count { font-size: .8rem }
+  .metric { padding: .85rem .8rem; gap: .3rem }
+  .metric-label { font-size: .78rem; gap: .4rem }
+  .metric .spark { height: 1.45rem }
+  .metric:nth-child(2) .spark { display: none }
+  .metric .time-value { grid-column: 1/-1; font-size: clamp(1.3rem,6vw,1.7rem) }
+  .calendar { gap: .3rem }
+  .day { min-height: 2.45rem }
+  .selector,.selectors { padding: .55rem }
+  .choose { gap: .55rem; grid-template-columns: 2ch 2.75rem minmax(0,1fr) auto auto; padding: .7rem .55rem }
+  .cal-nav { margin-inline-start: -.75rem }
+  .hours { gap: 1rem .2rem }
+  .hour { font-size: .74rem }
+  .stepper button { width: 2.75rem; padding-inline: 0 }
+  .stepper button span { display: none }
+  .feature { gap: .85rem }
+  .bar-label { font-size: .9rem }
+  .dialog-head .row { gap: .5rem }
+  .search input { font-size: 1rem }
+}
+@media (max-width:23rem) {
+  :root { --gap: .55rem; --pad: .85rem }
+  .wrap { width: calc(100% - 1.4rem) }
+  .brand { font-size: 1.03rem }
+  .brand svg { width: 1.6rem }
+  .story-toggle { padding-inline: .55rem }
+  .story-toggle .icon { display: none }
+  .story-mode .story-toggle .icon { display: block }
+  .picker,.story-toggle { font-size: .78rem }
+  .poster .kicker { font-size: .64rem }
+  .deck { width: 90% }
+  .transport { gap: .55rem }
+  .track span { font-size: .77rem }
+  .skip-buttons button { width: 1.85rem }
+  .metric-label { font-size: .74rem }
+  .metric { padding-inline: .65rem }
+  .short-list .song-row,.songs .song-row { grid-template-columns: 2ch 2.3rem minmax(0,1fr) 2.75rem; column-gap: .4rem }
+  .choose { gap: .45rem; grid-template-columns: 2ch 2.1rem minmax(0,1fr) auto auto; padding-inline: .4rem }
+  .day { min-height: 2.1rem }
+  .text-link { font-size: .82rem }
+  .calendar { gap: .25rem }
+  .hours { grid-template-columns: repeat(8,minmax(0,1fr)) }
+}
+</style>
+</head>
+<body>
+  <a class="skip" href="#panel">Saltar al contenido</a>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0">
+    <symbol id="i-mark" viewBox="0 0 36 36">
+      <path d="M5 16v6m6-13v18m7-23v28m7-22v16m6-12v7" transform="skewX(-12) translate(4)" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24">
+      <rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4M16.5 3v4M3 10h18M8 14h.1m3.9 0h.1M8 17.5h.1"/>
+    </symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M5.5 4.6a1.85 1.85 0 0 1 2.8-1.55l12.1 7.39a1.82 1.82 0 0 1 0 3.12L8.3 20.95a1.85 1.85 0 0 1-2.8-1.55Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><g stroke="none" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></g></symbol>
+    <symbol id="i-skip" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M3.5 5.6a1.35 1.35 0 0 1 2-1.2l10.2 6.4a1.4 1.4 0 0 1 0 2.4L5.5 19.6a1.35 1.35 0 0 1-2-1.2ZM18 5a1.45 1.45 0 0 1 2.9 0v14a1.45 1.45 0 0 1-2.9 0Z"/></symbol>
+    <symbol id="i-story" viewBox="0 0 24 24">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>
+      <path d="m10 8.5 5.5 3.5-5.5 3.5z" fill="currentColor" stroke-width="1.4"/>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 11H3.5v7.5a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V11H19"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 17v-5a9 9 0 0 1 18 0v5"/><rect x="3" y="12" width="5" height="9" rx="2"/><rect x="16" y="12" width="5" height="9" rx="2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.25"/><path d="M12 6.5V12l4 2.5"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13M9 9l12-2"/><ellipse cx="6" cy="18.5" rx="3" ry="2.5"/><ellipse cx="18" cy="16.5" rx="3" ry="2.5"/></symbol>
+    <symbol id="i-artists" viewBox="0 0 24 24"><circle cx="9" cy="7.5" r="4"/><path d="M2 20.5v-1.3a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1.3m0-16.7a4 4 0 0 1 0 7.4m2 3.2a5 5 0 0 1 4 4.8v1.3"/></symbol>
+    <symbol id="i-disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><circle cx="12" cy="12" r="2.6"/><path d="M6 12a6 6 0 0 1 6-6m6 6a6 6 0 0 1-6 6"/></symbol>
+    <symbol id="i-fire" viewBox="0 0 24 24"><path d="M9 21c-4-1-6-6-4-10 .5 2 2 3 2 3 0-5 5-7 4-12 5 3 6 7 6.5 9l1-2C22 15 19 20 15 21c2-3-1.6-5-2-7-1.5 2.5-4.5 3.5-4 7Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="i-glint" viewBox="0 0 64 64"><path d="M32 0C35 24 40 29 64 32 40 35 35 40 32 64 29 40 24 35 0 32 24 29 29 24 32 0Z" fill="currentColor" stroke="none"/></symbol>
+  </svg>
+  <div class="wrap">
+    <header class="header">
+      <a class="brand" href="#intro" id="home" translate="no"><svg aria-hidden="true"><use href="#i-mark"/></svg><strong>Wrapped</strong><em>Fusión</em></a>
+      <label class="picker date-picker">
+        <svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>
+        <span class="sr">Período de escucha</span><span id="period-label" aria-hidden="true"></span>
+        <svg class="icon small" aria-hidden="true"><use href="#i-down"/></svg>
+        <select id="period" name="period"></select>
+      </label>
+      <button type="button" class="story-toggle" id="story-mode" aria-pressed="false">
+        <svg class="icon" aria-hidden="true"><use href="#i-story"/></svg><span>Modo historia</span>
+      </button>
+      <a class="primary card-link" href="#card" id="card-link" aria-label="Mi tarjeta" title="Mi tarjeta">
+        <svg class="icon" aria-hidden="true"><use href="#i-share"/></svg><span>Mi tarjeta</span>
+      </a>
+      <nav id="menu" aria-label="Secciones del Wrapped"></nav>
+      <label class="picker chapter-picker">
+        <span class="sr">Sección del Wrapped</span><span id="chapter-label" aria-hidden="true"></span>
+        <svg class="icon small" aria-hidden="true"><use href="#i-down"/></svg>
+        <select id="chapter" name="chapter"></select>
+      </label>
+    </header>
+    <progress id="story-progress" aria-label="Progreso de la historia" max="10" value="1"></progress>
+    <main id="panel" tabindex="-1" aria-labelledby="heading"></main>
+    <div class="stepper">
+      <button type="button" id="prev" aria-label="Anterior"><svg class="icon reverse directional" aria-hidden="true"><use href="#i-arrow"/></svg><span>Anterior</span></button>
+      <span id="progress" aria-live="polite"></span>
+      <button type="button" id="next" aria-label="Siguiente"><span>Siguiente</span><svg class="icon directional" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+    </div>
+    <footer>
+      <span id="updated"></span>
+      <a href="http://localhost:4533/" target="_blank" rel="noopener noreferrer">Abrir Navidrome <svg aria-hidden="true" class="icon small directional"><use href="#i-external"/></svg></a>
+      <button type="button" id="motion-mode" aria-pressed="false"><span class="switch" aria-hidden="true"></span>Menos movimiento</button>
+    </footer>
+  </div>
+  <dialog id="day-dialog" aria-labelledby="day-title">
+    <div class="dialog-head">
+      <div class="row"><h2 id="day-title"></h2><button type="button" aria-label="Cerrar" id="close-day" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p id="day-stats" class="note"></p>
+      <label class="search">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <span class="sr">Buscar por canción o artista</span>
+        <input type="search" placeholder="Buscar canción o artista…" id="day-search" autocomplete="off" name="search" spellcheck="false">
+      </label>
+      <p role="status" class="note" id="day-results"></p>
+    </div>
+    <div id="day-scroll" role="region" aria-label="Historial del día" tabindex="0"><ol id="day-songs"></ol></div>
+  </dialog>
+  <template id="poster">
+    <section class="poster" aria-labelledby="heading">
+      <svg class="contours" aria-hidden="true" viewBox="0 0 1200 460" preserveAspectRatio="none"></svg>
+      <div class="headline">
+        <p class="kicker"></p>
+        <h1 id="heading"></h1>
+      </div>
+      <div class="artwork" aria-hidden="true">
+        <svg class="glint g1"><use href="#i-glint"/></svg><svg class="glint g2"><use href="#i-glint"/></svg>
+        <svg class="glint g3"><use href="#i-glint"/></svg><svg class="glint g4"><use href="#i-glint"/></svg>
+        <div class="disc">
+          <div class="platter">
+            <div class="label-art"><svg><use href="#i-mark"/></svg><b translate="no">FUSIÓN</b></div>
+          </div>
+        </div>
+        <div class="sleeve">
+          <div class="cover"></div>
+          <div class="barcode"></div>
+          <div class="stamp"><span>TOP</span><strong></strong></div>
+        </div>
+      </div>
+      <div class="deck">
+        <div class="transport">
+          <button type="button" class="play"></button>
+          <div class="track" role="status" aria-atomic="true"><strong dir="auto"></strong><span></span></div>
+          <div class="skip-buttons">
+            <button type="button" class="back" aria-label="Canción anterior"><svg class="icon reverse" aria-hidden="true"><use href="#i-skip"/></svg></button>
+            <button type="button" class="forward" aria-label="Siguiente canción"><svg class="icon" aria-hidden="true"><use href="#i-skip"/></svg></button>
+          </div>
+        </div>
+        <div class="timeline" dir="ltr">
+          <label class="scrub">
+            <span class="sr">Posición del fragmento</span>
+            <svg viewBox="0 0 336 32" preserveAspectRatio="none" aria-hidden="true"></svg>
+            <input type="range" min="0" max="10" step="0.1" value="0" name="position">
+          </label>
+          <span class="time" aria-hidden="true">0:10</span>
+        </div>
+        <p class="audio-status" role="status"></p>
+      </div>
+    </section>
+  </template>
+  <audio id="audio" preload="metadata"></audio>
+  <noscript>Activa JavaScript para recorrer tu Wrapped local.</noscript>
+  <script id="report-data" type="application/json">__REPORT_DATA__</script>
+  <script>
+    'use strict';
+async function renderFusionCard(stats, period) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1080;
+  canvas.height = 1920;
+  const ctx = canvas.getContext('2d');
+  const white = '#fff7ee';
+  const muted = '#e3d3ea';
+  const accent = '#e2ff75';
+
+  function tile(x,y,w,h,fill='#ffffff13',radius=26) {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.roundRect(x,y,w,h,radius);
+    ctx.fill();
+  }
+
+  function text(value,x,y,width,size,weight=600,color=white,maxLines=1) {
+    ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = color;
+    const lines = [];
+    let line = '';
+    for (const word of String(value).split(/\s+/)) {
+      const next = line ? `${line} ${word}` : word;
+      if (line && ctx.measureText(next).width > width) {
+        lines.push(line);
+        line = word;
+      } else line = next;
+    }
+    if (line) lines.push(line);
+    lines.slice(0,maxLines).forEach((entry,i) => {
+      const omit = i === maxLines-1 && lines.length > maxLines;
+      let visible = entry;
+      const shortened = omit || ctx.measureText(visible).width > width;
+      if (shortened) {
+        const chars = Array.from(visible);
+        while (chars.length && ctx.measureText(`${chars.join('')}…`).width > width) chars.pop();
+        visible = `${chars.join('').trimEnd()}…`;
+      }
+      ctx.fillText(visible,x,y+i*Math.round(size*1.14));
+    });
+  }
+
+  const base = ctx.createLinearGradient(0,0,1080,1920);
+  base.addColorStop(0,'#36224e');
+  base.addColorStop(.6,'#1b1736');
+  base.addColorStop(1,'#21132e');
+  ctx.fillStyle = base;
+  ctx.fillRect(0,0,1080,1920);
+  const glow = ctx.createRadialGradient(925,189,0,925,189,780);
+  glow.addColorStop(0,`${stats.intro_color}64`);
+  glow.addColorStop(1,`${stats.intro_color}00`);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0,0,1080,1920);
+  for (let i=0; i<3; i++) {
+    ctx.beginPath();
+    ctx.arc(1065,60,162+i*47,0,Math.PI*2);
+    ctx.strokeStyle = '#ffffff24';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  text('W R A P P E D   /   F U S I Ó N',66,90,650,26,750,accent);
+  text('Así sonó tu música',66,167,948,76,850);
+  text(period,68,223,942,34,600,muted);
+  const [song,artist,plays,artKey] = stats.songs[0];
+  tile(66,266,948,322,'#161027dc',34);
+  tile(84,284,286,286,'#473451',23);
+  if (artKey && report.covers[artKey]) {
+    const art = new Image();
+    art.src = report.covers[artKey];
+    try {
+      await art.decode();
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(84,284,286,286,23);
+      ctx.clip();
+      const side = Math.min(art.naturalWidth,art.naturalHeight);
+      ctx.drawImage(art,(art.naturalWidth-side)/2,(art.naturalHeight-side)/2,side,side,84,284,286,286);
+      ctx.restore();
+    } catch {
+      text('N.º 1',146,452,162,53,800,accent);
+    }
+  } else {
+    text('N.º 1',146,452,162,53,800,accent);
+  }
+  text('LA MÁS ESCUCHADA',408,343,570,24,750,accent);
+  text(song,408,415,570,54,800,white,2);
+  text(artist,410,524,568,31,500,muted);
+  text(listens(plays),410,562,568,24,700);
+
+  const metrics = [
+    [n(stats.total),'escuchas'],
+    [n(stats.distinct),'canciones'],
+    [n(stats.artist_count),'artistas'],
+    [days(stats.streak[0]),'mejor racha']
+  ];
+  metrics.forEach(([value,name],i) => {
+    const x = 66+i*241;
+    tile(x,621,225,138);
+    text(value,x+21,688,186,43,800,accent);
+    text(name,x+21,730,186,25,500,muted);
+  });
+
+  tile(66,809,948,373);
+  text('Tu Top 3',94,875,875,53,800);
+  stats.songs.slice(0,3).forEach(([title,by,count],i) => {
+    const y = 946+i*87;
+    text(`0${i+1}`,94,y,63,26,750,accent);
+    text(title,167,y,615,32,750);
+    text(by,168,y+34,615,24,500,muted);
+    text(listens(count),800,y,188,24,650,muted);
+  });
+
+  const favorites = [
+    ['ARTISTA MÁS ESCUCHADO',stats.artists[0]],
+    ['ÁLBUM O SENCILLO MÁS ESCUCHADO',stats.albums[0]]
+  ];
+  favorites.forEach(([label,row],i) => {
+    const x = 66+482*i;
+    tile(x,1212,466,215);
+    text(label,x+25,1262,416,20,750,accent);
+    text(row?.[0] || 'Sin datos',x+25,1317,416,37,750,white,2);
+    if (row) text(listens(row[2]),x+25,1401,416,24,550,muted);
+  });
+
+  tile(66,1457,948,271);
+  text('Tus géneros principales',94,1521,890,47,800);
+  const genres = stats.genres.slice(0,2);
+  if (!genres.length) text('Sin géneros etiquetados',94,1580,890,29,500,muted);
+  genres.forEach(([label,,count],i) => {
+    const y = 1579+i*71;
+    tile(94,y+16,892,9,'#ffffff24',4);
+    tile(94,y+16,892*count/genres[0][2],9,WRAPPED_COLORS[i],4);
+    text(label,94,y,675,29,650);
+    text(listens(count),800,y,188,23,550,muted);
+  });
+
+  const duration = `≈ ${n(Math.floor(stats.minutes/60))} h ${n(stats.minutes%60)} min`;
+  text(`${n(stats.dates)} días con música  ·  ${duration} de escucha estimada`,
+    68,1804,944,28,650);
+  text('Datos de Navidrome  /  Tu biblioteca personal',68,1860,944,24,500,muted);
+  return canvas;
+}
+
+const $ = id => document.getElementById(id);
+const report = JSON.parse($('report-data').textContent);
+// Palette from mdeik/Navidrome-Wrapped (MIT).
+const WRAPPED_COLORS = ['#FF9AA2','#FFB7B2','#FFDAC1','#E2F0CB','#B5EAD7','#C7CEEA','#F7C8E0','#DFCCFB','#95D5B2'];
+const panel = $('panel'), period = $('period'), chapter = $('chapter'), audio = $('audio');
+const chapters = [
+  ['intro','Resumen',intro], ['songs','Canciones',songs], ['artists','Artistas',ranking],
+  ['albums','Álbumes',ranking], ['hours','Hábitos',habits], ['night','Madrugada',night],
+  ['discover','Descubrimientos',discover], ['genres','Géneros',genres],
+  ['library','Biblioteca',library], ['card','Mi tarjeta',card]
+];
+const digits = new Intl.NumberFormat('es', {useGrouping:'always'});
+const n = x => digits.format(x);
+const pad = x => String(x).padStart(2,'0');
+const listens = v => `${n(v)} ${v === 1 ? 'escucha' : 'escuchas'}`;
+const days = v => `${n(v)} ${v === 1 ? 'día' : 'días'}`;
+const duration = m => m >= 60 ? `${n(Math.floor(m/60))} h${m%60 ? ` ${m%60} min` : ''}` : `${m} min`;
+const pct = (v,total) => `${total ? Math.round(v*100/total) : 0} %`;
+const dateObj = iso => new Date(`${iso}T12:00:00Z`);
+const format = (iso,options) => dateObj(iso).toLocaleDateString('es',{timeZone:'UTC',...options}).replace(/\./g,'');
+const shortDay = iso => format(iso,{day:'numeric',month:'short'});
+const monthName = key => format(key+'-01',{month:'long'});
+const periodName = key => key.length === 4 ? key : `${monthName(key)} ${key.slice(0,4)}`;
+const range = (a,b) => a === b ? shortDay(a) : `${shortDay(a)} – ${shortDay(b)}`;
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const motion = () => !reduced.matches && !document.body.classList.contains('less-motion');
+const rtl = () => getComputedStyle(document.documentElement).direction === 'rtl';
+const periods = Object.keys(report.periods).sort().reverse();
+const year = periods.find(k=>k.length===4);
+const calendar = report.calendar;
+let index = 0, player = null;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function group(cls,...items) {
+  const node = el('div',cls);
+  node.append(...items);
+  return node;
+}
+function svg(tag,attrs={}) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+  return node;
+}
+function icon(name,cls='') {
+  const node = svg('svg',{'aria-hidden':true, class:'icon '+cls});
+  node.append(svg('use',{href:'#i-'+name}));
+  return node;
+}
+function button(cls,label,action,sign) {
+  const node = el('button',cls);
+  node.type = 'button';
+  node.setAttribute('aria-label',label);
+  node.title = label;
+  node.append(sign ? icon(sign) : label);
+  node.addEventListener('click',action);
+  return node;
+}
+function picture(key,cls='thumb',eager=false) {
+  if (!report.covers[key]) return group(cls+' placeholder',icon('disc'));
+  const image = el('img',cls);
+  image.width = image.height = 320;
+  image.alt = '';
+  image.loading = eager ? 'eager' : 'lazy';
+  if (eager) image.fetchPriority = 'high';
+  image.src = report.covers[key];
+  return image;
+}
+function heading(text,explanation) {
+  const h = el('h1','page-title',text);
+  h.id = 'heading';
+  panel.append(group('page-head',el('p','kicker',chapters[index][0]==='library' ? 'Colección' : periodName(period.value)),h,
+    el('p','note',explanation)));
+}
+function route(page,key=period.value) { return `#seccion=${page}&period=${key}`; }
+function link(page,label,cls='text-link',key) {
+  const a = el('a',cls,label);
+  a.href = route(page,key);
+  if (cls==='text-link') a.append(icon('arrow','directional small'));
+  return a;
+}
+function labelPair(title,detail) {
+  const main = el('strong','',title);
+  main.dir='auto';
+  return group('pair',main,el('small','',detail));
+}
+function animatedNumber(value) {
+  const node = el('strong','value',n(value));
+  if (!motion()) return node;
+  const start = performance.now();
+  node.setAttribute('aria-hidden','true');
+  function animate(now) {
+    if (!node.isConnected) return;
+    const t = motion() ? Math.min(1,Math.max(0,(now-start)/640)) : 1;
+    node.textContent = n(Math.round(value*(1-(1-t)**3)));
+    if (t<1) requestAnimationFrame(animate);
+  }
+  requestAnimationFrame(animate);
+  return node;
+}
+
+// One transport for the record, the mini players and the nocturnal edition.
+function stopAudio() {
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  player = null;
+}
+function syncTransport() {
+  if (!player) return;
+  const {box,items,current} = player;
+  const playing = !audio.paused && !audio.ended;
+  box?.classList.toggle('playing',playing);
+  if (box) {
+    const btn = box.querySelector('.play');
+    btn.replaceChildren(icon(playing?'pause':'play'));
+    btn.title = (playing?'Pausar ':'Escuchar 10 segundos de ')+items[current].song[0];
+    btn.setAttribute('aria-label',btn.title);
+  }
+  panel.querySelectorAll('[data-listen]').forEach(btn=>{
+    const on = playing && Number(btn.dataset.listen)===current;
+    btn.classList.toggle('playing',on);
+    btn.replaceChildren(icon(on?'pause':'play'));
+    btn.title = (on?'Pausar ':'Escuchar 10 segundos de ')+items[btn.dataset.listen].song[0];
+    btn.setAttribute('aria-label',btn.title);
+  });
+}
+function updateTime() {
+  if (!player?.box) return;
+  const {box} = player;
+  const seconds = audio.ended ? 0 : Math.min(audio.currentTime || 0,10);
+  const input = box.querySelector('.scrub input');
+  input.value = seconds;
+  input.setAttribute('aria-valuetext',`${n(Math.round(seconds))} de 10 segundos`);
+  box.querySelector('.time').textContent = `0:${pad(Math.ceil(10-seconds))}`;
+  box.querySelector('.played').setAttribute('width',336*seconds/10);
+}
+function audioError() {
+  const note = panel.querySelector('.audio-status');
+  if (note) note.textContent='No se pudo reproducir este fragmento. Prueba con otro.';
+}
+function play() {
+  if (!audio.hasAttribute('src')) return;
+  audio.play().catch(error=>{ if (error.name!=='AbortError') audioError(); });
+}
+function listenTo(i) {
+  if (i!==player.current) changeTrack(i,true);
+  else if (audio.paused) play();
+  else audio.pause();
+}
+function changeTrack(i,start=false) {
+  const {box,items} = player;
+  player.current = i;
+  const {song:[name,artist,plays,key],cover} = items[i];
+  audio.pause();
+  if (report.audio[key]) audio.src=report.audio[key];
+  else audio.removeAttribute('src');
+  audio.load();
+  if (box) {
+    box.querySelector('.cover').replaceChildren(picture(cover,'jacket',true));
+    box.querySelector('.stamp strong').textContent = pad(i+1);
+    box.querySelector('.track strong').textContent = name;
+    box.querySelector('.track span').replaceChildren(el('bdi','',artist),` · ${listens(plays)}`);
+    box.querySelector('.audio-status').textContent = report.audio[key]?'':'Sin fragmento disponible.';
+    box.querySelector('.play').disabled = !report.audio[key];
+    box.querySelector('.timeline').hidden = !report.audio[key];
+    const peaks = report.waves[key] || [];
+    const wave = box.querySelector('.scrub svg');
+    const bars = peaks.map((p,j)=>{
+      const height = Math.max(3,p*.31);
+      return svg('rect',{x:j*4,y:16-height/2,height,width:2.5,rx:1.2});
+    });
+    if (!bars.length) bars.push(svg('rect',{x:0,y:14,width:336,height:4,rx:2}));
+    const mask = svg('clipPath',{id:'wave-bars'});
+    mask.append(...bars);
+    const strip = svg('g',{'clip-path':'url(#wave-bars)'});
+    strip.append(svg('rect',{width:336,height:32}),svg('rect',{class:'played',width:0,height:32}));
+    wave.replaceChildren(mask,strip);
+    if (motion() && box.isConnected) {
+      box.querySelector('.sleeve').animate([{transform:'translateX(6%) rotate(-3deg)'},{transform:'rotate(-9deg)'}],
+        {duration:360,easing:'cubic-bezier(.2,.8,.3,1)'});
+    }
+  }
+  syncTransport();
+  updateTime();
+  if (start) play();
+}
+audio.addEventListener('timeupdate',updateTime);
+audio.addEventListener('ended',updateTime);
+for (const event of ['play','pause','ended']) audio.addEventListener(event,syncTransport);
+audio.addEventListener('error',()=>{ if (audio.hasAttribute('src')) audioError(); });
+
+function poster(s,isNight=false) {
+  const box = $('poster').content.firstElementChild.cloneNode(true);
+  const items = isNight ? s.night_top : s.interactive_top;
+  const monthly = period.value.length>4;
+  const title = box.querySelector('h1');
+  const last = el('span','underlined',isNight?'madrugada':monthly?monthName(period.value):period.value);
+  const brush = svg('svg',{viewBox:'0 0 276 30',preserveAspectRatio:'none','aria-hidden':true});
+  brush.append(svg('path',{d:'M1 22 Q87 -5 266 4 L274 10 267 12 275 17 Q151 11 15 30 L18 26 3 28Z'}));
+  last.append(brush);
+  const line = el('span','second-line');
+  if (!isNight && !monthly) line.append('tu ');
+  line.append(last);
+  title.append(isNight?'Tu':'Así sonó',line);
+  if (monthly||isNight) line.style.setProperty('--adjust',`${Math.min(1,7.25/last.textContent.length)}em`);
+  box.querySelector('.kicker').textContent = isNight?`${listens(s.late_total)} · 00:00 – 05:59`:
+    `${range(s.start,s.end)} ${s.end.slice(0,4)}`;
+  const curves = box.querySelector('.contours');
+  for (let j=0;j<44;j++) {
+    curves.append(svg('path',{d:`M${310+j*9} 510 C${710+j*6} ${405-j*5} ${440+j*5} ${-180+j*11} 1260 ${83+j*8}`}));
+  }
+  box.querySelector('.skip-buttons').hidden = items.length<=1;
+  const skip = delta => changeTrack((player.current+delta+items.length)%items.length,!audio.paused);
+  box.querySelector('.back').onclick = ()=>skip(-1);
+  box.querySelector('.forward').onclick = ()=>skip(1);
+  box.querySelector('.play').onclick = ()=>listenTo(player.current);
+  box.querySelector('.scrub input').oninput = event=>{
+    if (audio.readyState) audio.currentTime=Number(event.target.value);
+    updateTime();
+  };
+  player = {box,items};
+  changeTrack(0);
+  panel.append(box);
+}
+
+// The bars describe actual daily activity; lines accumulate duration and artists.
+function spark(values,line,id) {
+  const chart = svg('svg',{viewBox:'0 0 116 48','aria-hidden':true,class:'spark',preserveAspectRatio:'none'});
+  const max=Math.max(1,...values);
+  if (line) {
+    const gradient=svg('linearGradient',{id,x1:0,y1:0,x2:0,y2:1});
+    for (const [offset,opacity] of [[0,.36],[1,0]]) gradient.append(svg('stop',{offset,'stop-color':'currentColor','stop-opacity':opacity}));
+    const points = [0,...values].map((v,i)=>[115*i/values.length,45-41*v/max]);
+    let d='M0 45';
+    points.slice(1).forEach(([x,y],i)=>{
+      const [oldX,oldY] = points[i],mid=(oldX+x)/2;
+      d+=` C${mid} ${oldY} ${mid} ${y} ${x} ${y}`;
+    });
+    chart.append(gradient,svg('path',{d:d+' L115 48H0Z',fill:`url(#${id})`}),
+      svg('path',{d,fill:'none',stroke:'currentColor','stroke-width':2.5,'stroke-linecap':'round'}));
+  } else {
+    const size=116/values.length;
+    values.forEach((value,i)=>{
+      const height=Math.max(3,value/max*43);
+      chart.append(svg('rect',{x:i*size,y:46-height,width:size*.65,height,rx:Math.min(2,size/3),
+        fill:'currentColor',opacity:value?1:.32}));
+    });
+  }
+  return chart;
+}
+function overview(s) {
+  const daily=Object.entries(calendar.days).filter(([date])=>date.startsWith(period.value));
+  const times=[],totals=[],unique=[];
+  let seconds=0;
+  for (const [,entries] of daily) {
+    const today=new Set();
+    for (const [,key] of entries) {
+      const len=calendar.tracks[key][2];
+      seconds+=len;
+      today.add(key);
+    }
+    totals.push(entries.length);
+    unique.push(today.size);
+    times.push(seconds);
+  }
+  const grid = group('metrics');
+  const stats = [
+    ['headphones','Escuchas',s.total,totals,'Escuchas por día activo'],
+    ['clock','Tiempo estimado',duration(s.minutes),times,'Suma de la duración de las canciones, acumulada por día activo'],
+    ['note','Canciones',s.distinct,unique,'Canciones distintas por día activo'],
+    ['artists','Artistas',s.artist_count,s.artist_trend,'Artistas distintos acumulados por día activo']
+  ];
+  stats.forEach(([sign,label,value,series,help],i)=>{
+    const text = group('metric-label', icon(sign),el('span','',label));
+    const number = typeof value==='number' ? animatedNumber(value) : el('strong','value time-value',value);
+    const tile = group('metric',text,number,spark(series,i%2===1,`trend${i}`));
+    if (number.hasAttribute('aria-hidden')) tile.append(el('span','sr',n(value)));
+    tile.title=help;
+    grid.append(tile);
+  });
+  return grid;
+}
+function songRow(entry,i,withPlay=true) {
+  const {song:[title,artist,plays,key],cover} = entry;
+  const row = group('song-row',el('span','position',pad(i+1)),picture(cover),labelPair(title,artist),
+    el('span','count',listens(plays)));
+  if (withPlay && report.audio[key]) {
+    const btn = button('mini-play',`Escuchar 10 segundos de ${title}`,()=>listenTo(i),'play');
+    btn.dataset.listen=i;
+    row.append(btn);
+  }
+  return row;
+}
+function shortList(items,night=false) {
+  const list=el('ol','short-list');
+  items.forEach((entry,i)=>{
+    const li=el('li');
+    li.append(songRow(entry,i));
+    list.append(li);
+  });
+  const title=el('h2','',night?'Tu top de madrugada':`Tu top ${items.length}`);
+  const head=group('row',title);
+  if (!night) head.append(link('songs','Ver ranking'));
+  return group('surface',head,list);
+}
+function monthLeaders(s) {
+  if (period.value.length!==4 || s.months.length<2) return;
+  const grid=group('months');
+  for (const [m,count] of s.months) {
+    const stats=report.periods[m], [title,artist,plays,key]=stats.songs[0];
+    const tile=link('intro','','month-link',m);
+    tile.append(group('row',el('h3','',monthName(m)),icon('external','directional small')),
+      el('p','note',listens(count)),group('month-leader',picture(key),labelPair(title,`${artist} · ${listens(plays)}`)));
+    grid.append(tile);
+  }
+  panel.append(group('section',el('h2','','Tu número uno, mes a mes'),grid));
+}
+function intro(s) {
+  poster(s);
+  panel.append(overview(s),group('split home-split',shortList(s.interactive_top),calendarView(s)));
+  monthLeaders(s);
+  panel.append(el('p','note',`Historial de Navidrome desde el ${format(report.start,{dateStyle:'long'})}. El tiempo estimado suma la duración de cada canción reproducida.`));
+}
+
+const dialog=$('day-dialog'), search=$('day-search');
+const fold = str=>str.toLocaleLowerCase('es').normalize('NFD').replace(/\p{M}/gu,'');
+function openDay(day) {
+  const items=calendar.days[day];
+  if (!items?.length) return;
+  const seconds=items.reduce((sum,[,idx])=>sum+calendar.tracks[idx][2],0);
+  $('day-title').textContent=format(day,{weekday:'long',day:'numeric',month:'long'});
+  $('day-stats').textContent=`${listens(items.length)} · ${duration(Math.round(seconds/60))} aprox. · Hora local`;
+  search.value='';
+  function results() {
+    const query=fold(search.value.trim());
+    const rows=[];
+    for (const [minute,idx] of items) {
+      const [name,artist]=calendar.tracks[idx];
+      if (!fold(`${name} ${artist}`).includes(query)) continue;
+      const li=el('li');
+      li.append(el('time','',`${pad(Math.floor(minute/60))}:${pad(minute%60)}`),labelPair(name,artist));
+      rows.push(li);
+    }
+    $('day-results').textContent=query ? (rows.length ? listens(rows.length) : 'Sin coincidencias. Prueba con otro nombre.') : '';
+    $('day-songs').replaceChildren(...rows);
+    $('day-scroll').scrollTop=0;
+  }
+  search.oninput=results;
+  results();
+  dialog.showModal();
+}
+$('close-day').onclick=()=>dialog.close();
+dialog.addEventListener('click',e=>{ if(e.target===dialog) dialog.close(); });
+function calendarView(s) {
+  const months=s.months.map(row=>row[0]);
+  let current=months.indexOf(s.top_day[0].slice(0,7));
+  const month=el('h3');
+  month.setAttribute('aria-live','polite');
+  const prev=button('round reverse-dir','Mes anterior',()=>draw(current-1),'next');
+  const next=button('round next-dir','Mes siguiente',()=>draw(current+1),'next');
+  const grid=group('calendar');
+  const peak=s.top_day[1];
+  function draw(i) {
+    current=i;
+    const key=months[i], start=dateObj(key+'-01');
+    const length=new Date(Date.UTC(start.getUTCFullYear(),start.getUTCMonth()+1,0)).getUTCDate();
+    month.textContent=periodName(key);
+    prev.disabled=i===0;
+    next.disabled=i===months.length-1;
+    grid.replaceChildren();
+    for (let d=1;d<=7;d++) grid.append(el('span','weekday',format(`2024-01-${pad(d)}`,{weekday:'short'})));
+    for (let d=1;d<=length;d++) {
+      const keyDay=`${key}-${pad(d)}`, plays=calendar.days[keyDay]?.length || 0;
+      const day=el('button','day',d);
+      day.type='button';
+      day.disabled=!plays;
+      day.title=`${shortDay(keyDay)} · ${listens(plays)}`;
+      day.setAttribute('aria-label',day.title);
+      if (plays) {
+        day.dataset.level=Math.ceil(4*plays/peak);
+        day.onclick=()=>openDay(keyDay);
+      }
+      if(d===1) day.style.gridColumnStart=(start.getUTCDay()+6)%7+1;
+      grid.append(day);
+    }
+  }
+  draw(current);
+  const controls=group('cal-nav',prev,month,next);
+  if (months.length===1) prev.hidden=next.hidden=true;
+  const top=button('peak-link',`${shortDay(s.top_day[0])} · ${listens(peak)}`,()=>openDay(s.top_day[0]));
+  const peakLine=group('peak',el('span','','Récord:'),top);
+  return group('surface calendar-view',group('row',el('h2','','Tu actividad'),controls),
+    el('p','note','Elige un día de color para ver qué escuchaste.'),grid,peakLine,
+    group('streak',icon('fire'),el('span','',`${days(s.dates)} con música · Mejor racha: ${days(s.streak[0])} (${range(s.streak[1],s.streak[2])})`)));
+}
+
+function songs(s) {
+  heading('Tus canciones',`Escuchaste ${n(s.distinct)} canciones distintas. Abre un puesto del top ${s.interactive_top.length} para ver su evolución mensual.`);
+  const items=s.interactive_top;
+  player={items,current:-1};
+  const list=el('ol','songs surface');
+  s.songs.forEach(([title,artist,plays],i)=>{
+    const li=el('li','reveal');
+    li.style.setProperty('--delay',`${i<5?(4-i)*75:0}ms`);
+    if (i<items.length) {
+      const entry=items[i];
+      const details=el('details');
+      details.name='top';
+      const summary=el('summary');
+      const row=songRow(entry,i,false);
+      row.append(icon('down'));
+      summary.append(row);
+      const graph=group('track-graph',el('h3','',`Por mes · ${period.value.slice(0,4)}`),
+        bars(entry.months.map(([m,c])=>[monthName(m),c])));
+      const detail=group('track-detail',picture(entry.cover,'detail-art'),graph);
+      if (report.audio[entry.song[3]]) {
+        const btn=button('mini-play',`Escuchar 10 segundos de ${title}`,()=>listenTo(i),'play');
+        btn.dataset.listen=i;
+        graph.append(group('preview-control',btn,el('span','note','Fragmento · 10 s')));
+      }
+      details.append(summary,detail);
+      details.addEventListener('toggle',()=>{if(!details.open && player?.items===items && player.current===i) audio.pause();});
+      li.append(details);
+    } else li.append(songRow({song:[title,artist,plays],cover:s.song_covers[i]},i,false));
+    list.append(li);
+  });
+  const status=el('p','audio-status');
+  status.setAttribute('role','status');
+  panel.append(list,status);
+}
+function ranking(s,page) {
+  const artists=page==='artists';
+  const rows=s[page], focus=artists?s.artist_focus:s.album_focus;
+  heading(artists?'Tus artistas':'Tus álbumes',artists?
+    'Elige un artista para ver sus canciones. Las colaboraciones cuentan para cada artista acreditado.':
+    'Elige un lanzamiento para ver sus canciones. También se incluyen los sencillos.');
+  if (!rows.length) { panel.append(el('p','note','Sin datos para este período.')); return; }
+  const list=el('ol','selectors surface'), lead=group('surface focus-card');
+  lead.setAttribute('aria-live','polite');
+  const options=[];
+  function pick(i) {
+    options.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));
+    const [name,by,count]=rows[i], detail=focus[i];
+    lead.replaceChildren(el('p','kicker',`Puesto ${pad(i+1)} · ${listens(count)}`),
+      group('feature',picture(detail.cover,'detail-art',true),group('feature-text',el('h2','',name),
+        el('p','note',by||`${n(detail.distinct)} ${detail.distinct===1?'canción':'canciones'}`))),
+      el('h3','','Lo que más escuchaste'),bars(detail.songs));
+    if (artists && detail.cover) lead.append(el('p','note','Portada de la canción que más escuchaste de este artista.'));
+  }
+  rows.forEach(([title,artist,count],i)=>{
+    const li=el('li');
+    const btn=button('choose',`${i+1}. ${title} ${artist} · ${listens(count)}`,()=>pick(i));
+    btn.replaceChildren(el('span','position',pad(i+1)),picture(focus[i].cover),labelPair(title,artist),
+      el('span','count',n(count)),icon('next','small directional'));
+    options.push(btn);
+    li.append(btn);
+    list.append(li);
+  });
+  pick(0);
+  panel.append(group('split ranks',list,lead));
+}
+function bars(rows,colored=false) {
+  const list=el('ol','bars');
+  const max=Math.max(1,...rows.map(r=>r[1]));
+  rows.forEach(([name,count],i)=>{
+    const row=el('li');
+    const line=el('i');
+    line.style.setProperty('--bar',`${100*count/max}%`);
+    if (colored) line.style.setProperty('--tone',WRAPPED_COLORS[i%WRAPPED_COLORS.length]);
+    row.append(group('bar-label',el('span','',name),el('span','count',n(count))),line);
+    list.append(row);
+  });
+  return list;
+}
+function habits(s) {
+  const max=Math.max(...s.hours), peak=s.hours.indexOf(max);
+  const hour=h=>`${pad(h%24)}:00`;
+  heading('Tu reloj musical',`Tu hora más activa fue de ${hour(peak)} a ${hour(peak+1)}, con ${listens(max)}. Horario local.`);
+  const chart=el('fieldset','hours');
+  chart.append(el('legend','','Elige una hora'));
+  const status=el('p','hour-status');
+  status.setAttribute('role','status');
+  function pick(h) {
+    status.textContent=`${hour(h)} – ${hour(h+1)} · ${listens(s.hours[h])}`;
+  }
+  s.hours.forEach((plays,i)=>{
+    const label=el('label','hour');
+    const radio=el('input','sr');
+    radio.type='radio';
+    radio.name='wrapped-hour';
+    radio.checked=i===peak;
+    radio.setAttribute('aria-label',`${hour(i)} · ${listens(plays)}`);
+    radio.onchange=()=>pick(i);
+    const bar=el('i');
+    bar.style.height=`${100*plays/max}%`;
+    label.append(radio,group('hour-slot',bar),el('span','',pad(i)));
+    chart.append(label);
+  });
+  pick(peak);
+  const week=s.weekdays.map((v,i)=>[format(`2024-01-${pad(i+1)}`,{weekday:'long'}),v]);
+  panel.append(group('surface',chart,status),group('split',calendarView(s),group('surface',el('h2','','Días de la semana'),bars(week))));
+  if(s.months.length>1) panel.append(group('surface',el('h2','','Escuchas por mes'),bars(s.months.map(([m,c])=>[monthName(m),c]))));
+}
+function night(s) {
+  if (!s.late_total) { heading('De madrugada','No hay escuchas entre las 00:00 y las 05:59 en este período.'); return; }
+  poster(s,true);
+  panel.append(group('split',shortList(s.night_top,true),
+    group('surface',el('h2','',`${pct(s.late_total,s.total)} de tus escuchas`),
+      el('p','note','Entre medianoche y las seis de la mañana, hora local.'),
+      bars(s.hours.slice(0,6).map((v,i)=>[pad(i)+':00',v])))));
+}
+function discover(s) {
+  heading('Descubrimientos','Primera escucha según el historial de Navidrome. Los créditos incluyen colaboraciones.');
+  const artists=group('surface',el('h2','',`${n(s.new_artists)} artistas nuevos`));
+  const imports=group('surface',el('h2','','De Spotify a tu biblioteca'),
+    el('p','note',`${n(s.spotify_tracks)} canciones importadas · ${listens(s.spotify_plays)}`));
+  for (const [box,rows,by] of [[artists,s.discoveries,true],[imports,s.spotify,false]]) {
+    const list=el('ol','pairs');
+    rows.forEach(([name,sub,plays,star])=>{
+      const row=el('li');
+      row.append(labelPair(name,by?`Desde el ${shortDay(sub)}`:sub+(star?' · Favorita':'')),el('span','count',listens(plays)));
+      list.append(row);
+    });
+    box.append(rows.length?list:el('p','note','Sin escuchas en este período.'));
+  }
+  panel.append(group('split',artists,imports));
+}
+function genres(s) {
+  heading('Géneros y décadas',`${n(s.tagged)} de ${listens(s.total)} tienen género. Una misma escucha puede contar en varios géneros.`);
+  const chart=(name,rows)=>group('surface',el('h2','',name),rows.length ? bars(rows,true) : el('p','note','Sin datos en este período.'));
+  panel.append(group('split',chart('Géneros principales',s.genres.map(([name,,c])=>[name,c])),
+    chart('Décadas de publicación',s.decades.map(([yr,c])=>['Años '+yr,c]))),
+    el('p','note','La década corresponde al año etiquetado en tu biblioteca. Las barras comparan escuchas dentro de cada lista.'));
+}
+function library() {
+  const lib=report.library;
+  heading('Tu biblioteca',`Estado del ${format(report.updated.slice(0,10),{dateStyle:'long'})}, independiente del período elegido.`);
+  const meters=group('surface');
+  for (const [name,value] of [['Audio FLAC',lib.flac],['Audio MP3',lib.mp3],['Letra sincronizada',lib.synced],['Importadas de Spotify',lib.spotify]]) {
+    const progress=el('progress');
+    progress.max=lib.total||1;
+    progress.value=value;
+    progress.setAttribute('aria-label',name);
+    meters.append(group('meter',group('row',el('strong','',name),el('span','count',`${n(value)} · ${pct(value,lib.total)}`)),progress));
+  }
+  panel.append(group('split',group('collection',icon('disc'),animatedNumber(lib.total),
+    el('h2','',`canciones en Navidrome`),el('p','',`${n(lib.synced)} con letra sincronizada`)),meters),
+    el('p','note','Las letras incluyen archivos LRC asociados a cada canción y letras sincronizadas guardadas en Navidrome.'));
+}
+async function card(s) {
+  const key=period.value, periodText=periodName(key);
+  heading('Mi tarjeta',`Tu resumen de ${periodText} en una imagen vertical para compartir.`);
+  const preview=group('preview'), actions=group('card-actions',el('h2','',periodText),
+    el('p','note','Tu top 3, artista y álbum del período, géneros y mejor racha.'));
+  const status=el('p','note','Preparando la imagen…');
+  status.setAttribute('role','status');
+  actions.append(status);
+  panel.append(group('share-sheet',preview,actions));
+  try {
+    const canvas=await renderFusionCard(s,periodText);
+    if (!preview.isConnected) return;
+    const img=el('img');
+    img.width=canvas.width;
+    img.height=canvas.height;
+    img.alt=`${periodText}: ${listens(s.total)}, ${n(s.distinct)} canciones, ${n(s.artist_count)} artistas, racha de ${days(s.streak[0])}. Top: ${s.songs.slice(0,3).map(r=>r[0]).join(', ')}. Artista: ${s.artists[0]?.[0]||'sin datos'}. Álbum: ${s.albums[0]?.[0]||'sin datos'}. Géneros: ${s.genres.slice(0,2).map(r=>r[0]).join(', ')||'sin datos'}. ${days(s.dates)} con música; ${duration(s.minutes)} de escucha estimada.`;
+    img.src=canvas.toDataURL('image/png');
+    const download=el('a','primary download');
+    download.append(icon('download'),'Descargar tarjeta PNG');
+    download.href=img.src;
+    download.download=`Mi Wrapped - ${key}.png`;
+    preview.append(img);
+    actions.insertBefore(download,status);
+    status.textContent='PNG · 1080 × 1920 px';
+  } catch { status.textContent='No se pudo generar la imagen. Vuelve a abrir la tarjeta.'; }
+}
+
+function homeFocus() {
+  panel.focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+function show(focus=true) {
+  if (dialog.open) dialog.close();
+  stopAudio();
+  const state=new URLSearchParams(location.hash.length>1 ? location.hash.slice(1) : location.search);
+  index=Math.max(0,chapters.findIndex(([key])=>state.get('seccion')===key));
+  period.value=periods.includes(state.get('period')) ? state.get('period') : year;
+  const [page,name,render]=chapters[index];
+  const s=report.periods[period.value];
+  chapter.value=page;
+  document.title=`${name} · ${periodName(period.value)} · Wrapped Fusión`;
+  $('chapter-label').textContent=name;
+  $('period-label').textContent=period.value.length===4?period.value:format(period.value+'-01',{month:'short',year:'numeric'});
+  $('home').href=route('intro');
+  for (const a of document.querySelectorAll('#menu a,#card-link')) {
+    a.href=route(a.dataset.page);
+    if (a.dataset.page===page) a.setAttribute('aria-current','page');
+    else a.removeAttribute('aria-current');
+  }
+  $('prev').disabled=index===0;
+  $('next').disabled=index===chapters.length-1;
+  $('progress').textContent=`${index+1} de ${chapters.length} · ${name}`;
+  $('story-progress').value=index+1;
+  panel.dataset.page=page;
+  panel.replaceChildren();
+  render(s,page);
+  if(focus) homeFocus();
+}
+function step(delta) {
+  if (chapters[index+delta]) location.hash=route(chapters[index+delta][0]);
+}
+function toggleStory() {
+  const active=document.body.classList.toggle('story-mode');
+  const btn=$('story-mode');
+  btn.setAttribute('aria-pressed',active);
+  btn.replaceChildren(icon(active?'close':'story'),el('span','',active?'Salir de la historia':'Modo historia'));
+  if (active) homeFocus();
+  else { window.scrollTo(0,0); btn.focus(); }
+}
+for (const [annual,label] of [[true,'Por año'],[false,'Por mes']]) {
+  const group=el('optgroup');
+  group.label=label;
+  for (const key of periods.filter(k=>(k.length===4)===annual)) group.append(new Option(periodName(key),key));
+  period.append(group);
+}
+for (const [key,label] of chapters) {
+  chapter.append(new Option(label,key));
+  const a=key==='card' ? $('card-link') : link(key,label,'nav-link');
+  a.dataset.page=key;
+  if (key!=='card') $('menu').append(a);
+}
+period.onchange=()=>{ location.hash=route(chapter.value,period.value); };
+chapter.onchange=()=>{ location.hash=route(chapter.value); };
+$('prev').onclick=()=>step(-1);
+$('next').onclick=()=>step(1);
+$('story-mode').onclick=toggleStory;
+$('motion-mode').onclick=()=>{
+  $('motion-mode').setAttribute('aria-pressed',document.body.classList.toggle('less-motion'));
+};
+document.querySelector('.skip').onclick=e=>{ e.preventDefault(); panel.focus(); };
+document.addEventListener('keydown',event=>{
+  if (dialog.open || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key==='Escape' && document.body.classList.contains('story-mode')) return toggleStory();
+  if (event.target.closest('select,input,textarea,summary,[contenteditable]')) return;
+  if (event.key==='ArrowRight') step(rtl()?-1:1);
+  if (event.key==='ArrowLeft') step(rtl()?1:-1);
+});
+let touch;
+panel.addEventListener('pointerdown',e=>{
+  if (!document.body.classList.contains('story-mode')||!e.isPrimary||e.pointerType!=='touch'||
+      e.target.closest('input,button,label,a,summary,select')) return;
+  touch={x:e.clientX,y:e.clientY,id:e.pointerId};
+  panel.setPointerCapture(e.pointerId);
+});
+panel.addEventListener('pointercancel',()=>{touch=null;});
+panel.addEventListener('pointerup',e=>{
+  if (!touch||touch.id!==e.pointerId) return;
+  const dx=e.clientX-touch.x, dy=e.clientY-touch.y;
+  touch=null;
+  if (Math.abs(dx)>55 && Math.abs(dx)>1.5*Math.abs(dy)) step((dx<0?1:-1)*(rtl()?-1:1));
+});
+window.addEventListener('hashchange',()=>show());
+window.addEventListener('pagehide',()=>audio.pause());
+$('updated').textContent=`Actualizado el ${shortDay(report.updated.slice(0,10))} ${report.updated.slice(0,4)} · ${report.updated.slice(11)}`;
+show(false);
+
+  </script>
+</body>
+</html>
+"""
+
+
+def main():
+    global ACCOUNT, DATAB, LIBRARY, SPOTIFY
+    parser = argparse.ArgumentParser(description="Regenera Wrapped - Fusión.html con el historial actual.")
+    parser.add_argument("--dest", metavar="CARPETA", help="carpeta de salida; por defecto, el Escritorio")
+    parser.add_argument("--user", default=ACCOUNT, help="usuario de Navidrome")
+    parser.add_argument("--db", default=str(DATAB), help="ruta a navidrome.db")
+    parser.add_argument("--library", default=str(LIBRARY), help="raíz de la biblioteca musical")
+    parser.add_argument("--spotify", default=str(SPOTIFY), help="JSON de importaciones de Spotify (opcional)")
+    args = parser.parse_args()
+    ACCOUNT, DATAB, LIBRARY = args.user, Path(args.db), Path(args.library)
+    SPOTIFY = Path(args.spotify)
+    desktop = Path(args.dest) if args.dest else Path(
+        subprocess.check_output(["xdg-user-dir", "DESKTOP"], text=True).strip())
+    dest = desktop / DEST_NAME
+    if dest.is_symlink() or (dest.exists() and MARKER not in dest.read_text(encoding="utf-8")[:250]):
+        raise SystemExit(f"No sobreescribí un archivo ajeno: {dest}")
+    if TEMPLATE.count("__REPORT_DATA__") != 1:
+        raise SystemExit("La plantilla no tiene el hueco de datos.")
+    report = report_data()
+    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=dest.parent, delete=False) as f:
+        f.write(TEMPLATE.replace("__REPORT_DATA__", payload))
+    os.chmod(f.name, 0o600)
+    os.replace(f.name, dest)
+    listens = sum(stats["total"] for key, stats in report["periods"].items() if len(key) == 4)
+    print(f"{dest} · {listens} escuchas con fecha · {len(report['periods'])} períodos · "
+          f"Biblioteca: {report['library']}")
+
+
+if __name__ == "__main__":
+    main()
